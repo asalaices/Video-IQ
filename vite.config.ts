@@ -3,6 +3,9 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   plugins: [react()],
+  server: {
+    proxy: { '/api': 'http://127.0.0.1:3001' },
+  },
   test: {
     // Let jsdom own storage rather than Node's experimental global implementation.
     execArgv: ['--no-experimental-webstorage'],

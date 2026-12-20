@@ -1,93 +1,122 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
-import { STORAGE_KEY } from '../src/progress';
+import type { Catalog, Media } from '../src/api';
 
-function setPlayback(video: HTMLVideoElement, seconds: number, duration = 16) {
-  Object.defineProperty(video, 'duration', { configurable: true, value: duration });
+const first: Media = { id: 'a'.repeat(64), library_id: 'library-1', library_name: 'Family movies', relative_path: 'First.Film.mp4', title: 'First Film', kind: 'Movies', demo: 0, extension: '.mp4', bytes: 20000, supported: 1, seconds: null, duration: null, completed: null };
+const unsupported: Media = { ...first, id: 'b'.repeat(64), title: 'Archive', relative_path: 'Archive.mkv', extension: '.mkv', supported: 0 };
+let saved: Catalog;
+let failProgress = false;
+let failState = false;
+function configured() {
+  saved.libraries = [{ id: 'library-1', name: 'Family movies', kind: 'Movies', path: '/media/films', demo: false, scan_status: 'ready', scanned_at: null, errors: [] }];
+  saved.media = [{ ...first }, { ...unsupported }];
+}
+beforeEach(() => {
+  saved = { settings: { serverName: 'My Video-IQ', databasePath: '/runtime/video-iq.sqlite' }, libraries: [], media: [] };
+  failProgress = false; failState = false;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const data = init?.body ? JSON.parse(String(init.body)) : {};
+    if (url === '/api/state' && failState) return new Response(JSON.stringify({ error: 'Server unavailable' }), { status: 503 });
+    if (url === '/api/settings') saved.settings.serverName = data.serverName;
+    if (url === '/api/libraries') configured();
+    if (url.endsWith('/scan')) { saved.libraries[0].scan_status = 'ready'; saved.libraries[0].errors = []; }
+    if (url.endsWith('/progress')) {
+      if (failProgress) return new Response(JSON.stringify({ error: 'Disk unavailable' }), { status: 500 });
+      const item = saved.media.find((media) => url.includes(media.id));
+      if (!item) throw new Error('Unknown fixture media');
+      Object.assign(item, data, { completed: data.completed ? 1 : 0 });
+      return new Response(JSON.stringify({ saved: true }));
+    }
+    return new Response(JSON.stringify(saved));
+  }));
+});
+async function home() { await screen.findByRole('heading', { name: 'Your media, all together.' }); }
+function playback(video: HTMLVideoElement, seconds: number) {
+  Object.defineProperty(video, 'duration', { configurable: true, value: 16 });
   video.currentTime = seconds;
 }
-
-describe('learning library', () => {
-  it('searches titles, descriptions and topics, combines filters, and recovers from no results', async () => {
+describe('configured local media UI', () => {
+  it('starts with real setup, configures a folder through the backend and saves server settings', async () => {
     const user = userEvent.setup();
-    render(<App />);
-    const search = screen.getByRole('searchbox', { name: 'Search studies' });
-    await user.type(search, '  SINE ');
-    expect(screen.getByRole('button', { name: 'Watch Meet the sine wave' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Watch When light adds up' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Design' }));
-    expect(screen.getByText('No studies found.')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Explore all studies' }));
-    expect(screen.getByRole('button', { name: 'Watch When light adds up' })).toBeInTheDocument();
-    await user.type(search, 'circular');
-    expect(screen.getByRole('button', { name: 'Watch The rhythm of an orbit' })).toBeInTheDocument();
+    render(<App />); await home();
+    expect(screen.getByText('Bring your media home.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Open / })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Configure your first library/ }));
+    await user.clear(screen.getByLabelText('Server name'));
+    await user.type(screen.getByLabelText('Server name'), 'Living room');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await screen.findByText('Living room');
+    await user.type(screen.getByLabelText('Library name'), 'Family movies');
+    await user.type(screen.getByLabelText('Folder path'), '/media/films');
+    await user.click(screen.getByRole('button', { name: 'Add library & scan' }));
+    await screen.findByRole('heading', { name: 'Family movies' });
+    expect(fetch).toHaveBeenCalledWith('/api/libraries', expect.objectContaining({ body: JSON.stringify({ name: 'Family movies', path: '/media/films', kind: 'Movies' }) }));
+    await user.click(screen.getByRole('button', { name: 'Home' }));
+    expect(screen.getByRole('button', { name: 'Open First Film' })).toBeInTheDocument();
   });
-
-  it('opens the selected clip, persists progress, restores it after remount and marks completion', async () => {
+  it('searches catalog filenames and shows unsupported playback honestly', async () => {
     const user = userEvent.setup();
-    const first = render(<App />);
-    await user.click(screen.getByRole('button', { name: 'Watch Meet the sine wave' }));
-    const dialog = screen.getByRole('dialog', { name: 'Meet the sine wave' });
-    const video = within(dialog).getByLabelText<HTMLVideoElement>('Meet the sine wave video');
-    expect(video).toHaveAttribute('src', '/media/wave.mp4');
-    setPlayback(video, 6);
-    fireEvent.timeUpdate(video);
-    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!)).toEqual({
-      wave: { seconds: 6, duration: 16, completed: false },
-    });
-    await user.click(within(dialog).getByRole('button', { name: 'Close player' }));
-    expect(screen.getByRole('button', { name: 'Resume Meet the sine wave' })).toHaveFocus();
-    first.unmount();
-    render(<App />);
-    await user.click(screen.getByRole('button', { name: 'Continue learning' }));
-    expect(screen.queryByRole('button', { name: 'Watch The rhythm of an orbit' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Resume Meet the sine wave' }));
-    const resumed = screen.getByLabelText<HTMLVideoElement>('Meet the sine wave video');
-    setPlayback(resumed, 0);
-    fireEvent.loadedMetadata(resumed);
+    configured(); render(<App />); await home();
+    await user.type(screen.getByRole('searchbox', { name: 'Search media' }), 'ARCHIVE');
+    expect(screen.queryByRole('button', { name: 'Open First Film' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Open Archive' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Catalog only');
+    expect(screen.queryByRole('button', { name: 'Play media' })).not.toBeInTheDocument();
+  });
+  it('persists progress through the API and resumes after reload, with completion and focus return', async () => {
+    const user = userEvent.setup();
+    configured(); const firstRender = render(<App />); await home();
+    await user.click(screen.getByRole('button', { name: 'Open First Film' }));
+    await user.click(screen.getByRole('button', { name: /Play media/ }));
+    const video = screen.getByLabelText<HTMLVideoElement>('First Film video');
+    expect(video).toHaveAttribute('src', `/api/media/${first.id}/stream`);
+    playback(video, 6); fireEvent.timeUpdate(video);
+    await waitFor(() => expect(saved.media[0].seconds).toBe(6));
+    await user.click(screen.getByRole('button', { name: /Close details/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getAllByRole('button', { name: 'Open First Film' }).some((button) => button === document.activeElement)).toBe(true);
+    firstRender.unmount(); render(<App />); await home();
+    await user.click(screen.getByRole('button', { name: 'Continue watching' }));
+    await user.click(screen.getByRole('button', { name: 'Open First Film' }));
+    await user.click(screen.getByRole('button', { name: /Resume playback/ }));
+    const resumed = screen.getByLabelText<HTMLVideoElement>('First Film video');
+    playback(resumed, 0); fireEvent.loadedMetadata(resumed);
     expect(resumed.currentTime).toBe(6);
-    setPlayback(resumed, 16);
-    fireEvent.ended(resumed);
-    await user.click(screen.getByRole('button', { name: 'Close player' }));
-    expect(screen.getByText('Nothing to resume here yet.')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Discover' }));
-    await user.click(screen.getByRole('button', { name: 'Replay Meet the sine wave' }));
-    const replay = screen.getByLabelText<HTMLVideoElement>('Meet the sine wave video');
-    setPlayback(replay, 0);
-    fireEvent.loadedMetadata(replay);
-    expect(replay.currentTime).toBe(0);
+    playback(resumed, 16); fireEvent.ended(resumed);
+    await user.click(screen.getByRole('button', { name: /Close details/ }));
+    await screen.findByText('Nothing to resume yet.');
+    expect(saved.media[0].completed).toBe(1);
   });
-
-  it('shows storage errors without preventing playback and handles malformed saved data', async () => {
+  it('keeps failed progress saves visible and reports decoder errors', async () => {
     const user = userEvent.setup();
-    localStorage.setItem(STORAGE_KEY, '{"wave":{"seconds":-1}}');
-    render(<App />);
-    expect(screen.getByRole('alert')).toHaveTextContent('Saved progress could not be read');
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Quota exceeded'); });
-    await user.click(screen.getByRole('button', { name: 'Watch When light adds up' }));
-    const video = screen.getByLabelText<HTMLVideoElement>('When light adds up video');
-    setPlayback(video, 3);
-    fireEvent.timeUpdate(video);
-    expect(screen.getByText(/Progress could not be saved on this device/)).toBeInTheDocument();
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    configured(); failProgress = true;
+    render(<App />); await home();
+    await user.click(screen.getByRole('button', { name: 'Open First Film' }));
+    await user.click(screen.getByRole('button', { name: /Play media/ }));
+    const video = screen.getByLabelText<HTMLVideoElement>('First Film video');
+    playback(video, 5); fireEvent.timeUpdate(video);
+    await screen.findByText(/Watch progress was not saved/);
     fireEvent.error(video);
-    expect(screen.getByText(/This clip could not be loaded/)).toBeInTheDocument();
-  });
-
-  it('does not save unknown media duration and saves the last position on Escape', async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    await user.click(screen.getByRole('button', { name: 'Watch The rhythm of an orbit' }));
-    const video = screen.getByLabelText<HTMLVideoElement>('The rhythm of an orbit video');
-    setPlayback(video, 2, Number.NaN);
-    fireEvent.timeUpdate(video);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
-    setPlayback(video, 4);
-    fireEvent(screen.getByRole('dialog'), new Event('cancel', { bubbles: false, cancelable: true }));
+    expect(screen.getByText(/This file could not be played/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Close details/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /Close details/ })).not.toBeDisabled());
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Close without saving' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).orbit.seconds).toBe(4);
-    expect(screen.getByRole('button', { name: 'Resume The rhythm of an orbit' })).toHaveFocus();
+  });
+  it('surfaces scan errors with rescan controls and retries unavailable backend', async () => {
+    const user = userEvent.setup();
+    configured(); saved.libraries[0].scan_status = 'errors'; saved.libraries[0].errors = ['Cannot read library folder'];
+    failState = true; render(<App />);
+    await screen.findByRole('alert');
+    failState = false;
+    await user.click(screen.getByRole('button', { name: 'Retry connection' }));
+    await home();
+    await user.click(screen.getByRole('button', { name: 'View scan details' }));
+    expect(screen.getByText('Cannot read library folder')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => expect(screen.queryByText('Cannot read library folder')).not.toBeInTheDocument());
   });
 });

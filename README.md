@@ -1,85 +1,140 @@
 # Video-IQ
 
-Video-IQ is an original educational media application for discovering, watching,
-and revisiting learning videos. It draws on familiar media-library concepts
-while developing its own interface, branding, and implementation.
+Video-IQ is an original, single-user local media-library application inspired by
+the **functionality** of media-library products. It uses a React/TypeScript UI
+and a Node.js backend with a real SQLite database. It does not copy Plex code,
+branding, artwork, or proprietary assets and is not affiliated with Plex.
 
-## Current state
+## What works
 
-An interactive React and TypeScript web prototype is implemented with three
-bundled original educational visual studies. It uses Vite and runs entirely in
-the browser; no backend or external media service is needed.
+- Configure a server name and Movies, Shows, or Videos libraries in Settings.
+- Add an absolute folder path on the server machine and scan its subfolders.
+- Persist configuration, file catalog, and watch progress in SQLite.
+- Browse libraries from the sidebar and search titles, filenames, and libraries.
+- Open media details and stream eligible local files with native video controls.
+- Seek using HTTP byte ranges, resume playback after reload/restart, and browse
+  Continue watching. Completed files can be replayed.
+- See scan status, per-path errors, missing-file errors, and unsupported formats.
+- Rescan libraries or remove their catalog without deleting source media.
+- Enable a clearly labeled, optional original sample library in Settings.
+  Demo mode is **off by default**, not a replacement for your configured library.
 
-## Working features
+This is a working first slice, not a full Plex replacement. Shows are grouped
+by configured library and filenames, not automatically parsed into seasons.
+There is no metadata-provider lookup, artwork download, thumbnail extraction,
+transcoding, authentication, multiuser support, remote access, or deployment.
+Posters are original generated interface geometry, not extracted film artwork.
 
-- Browse the sample library and filter by Space, Mathematics, or Design.
-- Search titles, topics, and descriptions; combine search with topic filters.
-- Open a study in an accessible modal with native browser video controls.
-- Play, pause, seek, and replay the bundled silent H.264 MP4 clips.
-- Save watch positions and completion in this browser's local storage.
-- Resume unfinished studies through Continue learning, including after reload.
-- See an explanatory takeaway and media credits for each study.
-- Use the responsive layout on desktop and smaller screens.
+## Run the local application
 
-Playback failures and unavailable or malformed storage produce visible messages.
-If saving fails, viewing remains possible but progress may be lost on leaving.
-Progress belongs to the browser and origin, not a cloud account; clearing site
-data removes it. Completed studies replay from the beginning.
-
-## Run locally
-
-Use Node.js 24 or newer and npm. From the repository root:
+Use **Node.js 24 or newer** and npm. Node's built-in `node:sqlite` supplies SQLite;
+no separate database service, Python, or SQLite package is required. Some Node
+versions print an experimental SQLite warning.
 
 ```sh
 npm ci
+npm run build
+npm start
+```
+
+Open **http://127.0.0.1:3001**. The backend serves the production UI and API
+together and always binds to loopback. `npm run preview` is an alias for the
+same full local server, not a frontend-only preview.
+
+For frontend development, run these in two terminals:
+
+```sh
+# Terminal 1: SQLite API and media server
+npm run server
+
+# Terminal 2: React development server, proxying /api to port 3001
 npm run dev
 ```
 
-Open the local URL printed by Vite (normally `http://127.0.0.1:5173`).
+Open the Vite URL (normally **http://127.0.0.1:5173**). Keep the backend on its
+default port for this development proxy.
+
+## Configure your real library
+
+1. Open **Settings** or **Configure your first library**.
+2. Choose a name and type, then enter an absolute media folder path on the
+   machine running the server, for example `/absolute/path/to/Movies`.
+3. Select **Add library & scan**. The UI shows scanning and automatically
+   refreshes the catalog. Errors are listed under the library in Settings.
+4. Browse the library, open a file, and choose **Play media** or **Resume playback**.
+5. Use **Rescan** after adding, moving, or deleting files.
+
+Only configured roots are scanned. Hidden entries and non-video files are
+ignored. Symbolic links are skipped and reported; the filesystem root is not
+accepted as a library. Scans are bounded to 10,000 entries and 32 nested levels.
+On a scan with errors, existing catalog entries are retained rather than
+silently deleted. A complete error-free scan removes missing catalog entries.
+Missing files cannot be played even if retained in the catalog.
+
+To change a folder, remove its catalog and add the new path. Removing a library
+deletes that library's catalog and progress, **never its media files**.
+
+## SQLite storage and settings
+
+By default, the database is:
+
+```text
+~/.local/share/video-iq/video-iq.sqlite
+```
+
+Settings shows the actual database path. SQLite uses WAL mode, so companion
+`-wal` and `-shm` files may exist while the server runs. Watch progress is written
+through the API approximately every two playback seconds and on pause, end, or
+closing details; it is not stored in browser localStorage. A failed save is
+visible and offers an explicit close-without-saving action.
+
+Override the runtime directory or production port when starting the server:
+
+```sh
+VIDEO_IQ_DATA_DIR=/absolute/path/to/runtime VIDEO_IQ_PORT=3002 npm start
+```
+
+The port must be 1–65535. Stop the server before backing up its database and
+associated SQLite files. Protect the runtime directory with your normal local
+filesystem permissions. The app is local-only but has no authentication;
+other processes/users on the same machine may reach its loopback interface.
+Do not expose it through a proxy, tunnel, or public network.
+
+## Supported playback and honest limits
+
+MP4/M4V, WebM, and OGV containers are eligible for direct browser playback.
+**Actual codec support depends on your browser**; an MP4 containing an
+unsupported codec will produce a visible playback error. H.264 MP4 is used for
+the original test clips.
+
+MKV, AVI, MOV, WMV, FLV, MPEG/MPG, and TS files are cataloged but explicitly
+labeled **unsupported playback**. No transcoding is simulated or provided.
+The stream API uses catalog IDs, checks file containment, rejects replaced
+symbolic links, and supports single byte ranges (including suffix/open ranges),
+HEAD, and unsatisfiable-range responses. Multiple ranges are rejected.
+
+## Validation
 
 ```sh
 npm test
 npm run build
-npm run preview
 ```
 
-`npm test` runs focused Vitest and Testing Library behavioral tests.
-`npm run build` type-checks the application and tests, then writes the production
-site to `dist/`. `npm run preview` serves that build locally. These commands do
-not deploy the site. GitHub Actions is configured to run tests and the build on
-pushes and pull requests; configuration is not evidence of a hosted run.
+Tests use isolated temporary folders and SQLite databases. Behavioral coverage
+includes restart persistence, configuration validation, recursive scans/errors,
+catalog removal without deleting media, traversal/symlink boundaries, HTTP
+Range/HEAD handling, optional demo mode, backend startup validation, and core
+setup/search/player/progress UI flows. The build type-checks frontend, backend,
+and tests. GitHub Actions runs these checks on pushes and pull requests;
+configured CI is not proof of a hosted run.
 
-## Originality and media rights
+## Original media and rights
 
-Video-IQ must use original code, branding, and visual assets. It must not copy
-Plex proprietary code, logos, artwork, or interface assets, and is not affiliated
-with Plex.
+The optional demo contains three original silent 16-second visual studies,
+created with procedural FFmpeg drawing filters for Video-IQ, with no third-party
+footage, music, logos, or artwork. [Attribution and CC0 dedication](public/media/ATTRIBUTION.txt)
+apply to those clips only, not the entire application's source.
 
-The three bundled 16-second, 640x360 clips were generated specifically for
-Video-IQ with procedural FFmpeg drawing filters, without third-party footage,
-audio, or artwork. They illustrate periodic motion, a traveling sine wave, and
-additive color. They are silent illustrations rather than complete narrated
-lessons or recordings of physical experiments. The interface artwork uses
-original CSS and SVG geometry, with system-font fallbacks and no external asset
-requests.
-
-[Media attribution and CC0 dedication](public/media/ATTRIBUTION.txt) cover the
-sample clips only, not a license for the entire application source.
-
-Any future videos, thumbnails, or other assets must be original, public-domain,
-or licensed for the intended use and redistribution. Verify permissions, record
-sources and licenses, and retain required attribution and notices. Public
-availability alone is not permission to reuse an asset.
-
-## Prototype limits and next steps
-
-This is a small sample library, not a production streaming product. It has no
-authentication, uploads, transcoding, server-side library management, cloud sync,
-or external-service integrations. The local profile label does not represent
-a signed-in user. Browser H.264 support is required for these clips.
-
-1. Review the library, search, playback, and resume interactions with learners.
-2. Expand the educational content only after checking its accuracy and rights.
-3. Decide whether a larger product needs a backend or cross-device progress
-   before designing those capabilities.
-4. Confirm hosted CI and any deployment separately from local validation.
+Only configure media you are authorized to access and use. Any future bundled
+media or artwork must have verified permissions, source/license records, and
+required attribution. Public availability alone is not permission to reuse it.

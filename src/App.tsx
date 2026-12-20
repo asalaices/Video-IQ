@@ -1,150 +1,142 @@
-import { useRef, useState } from 'react';
-import { formatTime, lessons, type Lesson } from './library';
-import { readProgress, writeProgress, type Progress } from './progress';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { api, type Catalog, type Media } from './api';
+import { formatTime } from './library';
 
-function Artwork({ lesson, large = false }: { lesson: Lesson; large?: boolean }) {
-  return (
-    <div className={`artwork ${lesson.motif} ${large ? 'large' : ''}`} aria-hidden="true">
-      <div className="art-grid" />
-      {lesson.motif === 'orbit' && <><div className="orbit-ring" /><div className="sun" /><div className="planet" /></>}
-      {lesson.motif === 'wave' && <svg viewBox="0 0 400 180"><path d="M-20 90 C30 -20 70 -20 120 90 S210 200 260 90 S350 -20 400 90 S490 200 540 90" /></svg>}
-      {lesson.motif === 'color' && <><div className="light red" /><div className="light green" /><div className="light blue" /></>}
-      <span className="art-label">{lesson.category} / Visual study</span>
-    </div>
-  );
+function Poster({ media }: { media: Media }) {
+  return <div className={`poster ${media.kind.toLowerCase()}`} aria-hidden="true"><div className="poster-lines" /><span className="poster-type">{media.demo ? 'DEMO STUDY' : media.kind.toUpperCase()}</span><span className="poster-glyph">{media.title.slice(0, 1).toUpperCase()}</span><span className="poster-name">{media.title}</span><span className="poster-format">{media.extension.slice(1).toUpperCase()}</span></div>;
 }
 
-function Player({ lesson, saved, onProgress, onClose }: {
-  lesson: Lesson;
-  saved: Progress[string] | undefined;
-  onProgress: (id: string, seconds: number, duration: number, completed: boolean) => void;
-  onClose: () => void;
-}) {
-  const initial = useRef(saved);
-  const [error, setError] = useState(false);
-  const video = useRef<HTMLVideoElement>(null);
+function MediaDetail({ media, onClose, onSaved }: { media: Media; onClose: () => void; onSaved: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [playbackError, setPlaybackError] = useState('');
+  const [progressError, setProgressError] = useState('');
+  const initial = useRef(media);
+  const queue = useRef(Promise.resolve(true));
+  const lastSaved = useRef(-1);
+  const [saving, setSaving] = useState(false);
 
-  function save(element: HTMLVideoElement, completed = false) {
-    if (Number.isFinite(element.duration) && element.duration > 0 && Number.isFinite(element.currentTime)) {
-      onProgress(lesson.id, Math.min(element.currentTime, element.duration), element.duration,
-        completed || element.currentTime >= element.duration);
-    }
+  function save(element: HTMLVideoElement, force = false) {
+    if (!Number.isFinite(element.duration) || element.duration <= 0 || !Number.isFinite(element.currentTime)) return queue.current;
+    const seconds = Math.min(element.currentTime, element.duration);
+    if (!force && Math.abs(seconds - lastSaved.current) < 2) return queue.current;
+    lastSaved.current = seconds;
+    const data = { seconds, duration: element.duration, completed: element.ended || seconds >= element.duration };
+    queue.current = queue.current.then(async () => {
+      try {
+        await api(`/api/media/${media.id}/progress`, 'PUT', data);
+        setProgressError('');
+        return true;
+      } catch (failure) {
+        lastSaved.current = -1;
+        setProgressError(`Watch progress was not saved: ${failure instanceof Error ? failure.message : String(failure)}`);
+        return false;
+      }
+    });
+    return queue.current;
   }
-
-  function closePlayer() {
-    if (video.current) {
-      save(video.current, video.current.ended);
-      video.current.pause();
-    }
+  async function close() {
+    setSaving(true);
+    if (video.current) { video.current.pause(); await save(video.current, true); }
+    if (!await queue.current) { setSaving(false); return; }
     dialog.current?.close();
+    onSaved();
     onClose();
   }
 
-  return (
-    <dialog className="player-dialog" aria-labelledby="player-title"
-      ref={(element) => { dialog.current = element; if (element && !element.open) element.showModal(); }}
-      onCancel={(event) => { event.preventDefault(); closePlayer(); }}>
-      <div className="player-heading">
-        <span className="eyebrow">NOW LEARNING / {lesson.category}</span>
-        <button autoFocus className="icon-button" aria-label="Close player"
-          onClick={closePlayer}>Close <span aria-hidden="true">&times;</span></button>
-      </div>
-      <h2 id="player-title">{lesson.title}</h2>
-      <video ref={video} controls playsInline preload="metadata" src={lesson.source}
-        aria-label={`${lesson.title} video`}
-        onLoadedMetadata={(event) => {
-          const element = event.currentTarget;
-          const previous = initial.current;
-          if (previous && !previous.completed && Number.isFinite(element.duration)) {
-            element.currentTime = Math.min(previous.seconds, Math.max(0, element.duration - 0.1));
-          }
-        }}
-        onTimeUpdate={(event) => save(event.currentTarget, event.currentTarget.ended)}
-        onPause={(event) => save(event.currentTarget, event.currentTarget.ended)}
-        onEnded={(event) => save(event.currentTarget, true)}
-        onError={() => setError(true)} />
-      {error && <p role="alert">This clip could not be loaded. Check that the bundled media is available, then close and reopen the player to retry.</p>}
-      <p className="takeaway-label">THE IDEA TO TAKE WITH YOU</p>
-      <p className="takeaway">{lesson.takeaway}</p>
-      <p className="media-credit">Original Video-IQ visual study. Silent, illustrative sample clip. <a href="/media/ATTRIBUTION.txt" target="_blank" rel="noreferrer">Media attribution</a></p>
-    </dialog>
-  );
+  return <dialog className="media-dialog" aria-labelledby="detail-title" ref={(element) => { dialog.current = element; if (element && !element.open) element.showModal(); }} onCancel={(event) => { event.preventDefault(); if (!saving) void close(); }}>
+    <div className="detail-bar"><span>{media.library_name} / {media.demo ? 'Optional demo' : 'Local media'}</span><button autoFocus disabled={saving} aria-label="Close details" onClick={() => void close()}>{saving ? 'Saving...' : 'Close'} &times;</button></div>
+    {playing ? <video ref={video} controls autoPlay playsInline preload="metadata" src={`/api/media/${media.id}/stream`} aria-label={`${media.title} video`}
+      onLoadedMetadata={(event) => { const saved = initial.current; if (saved.seconds && !saved.completed && Number.isFinite(event.currentTarget.duration)) event.currentTarget.currentTime = Math.min(saved.seconds, Math.max(0, event.currentTarget.duration - .1)); }}
+      onTimeUpdate={(event) => { void save(event.currentTarget); }}
+      onPause={(event) => { void save(event.currentTarget, true); }}
+      onEnded={(event) => { void save(event.currentTarget, true); }}
+      onError={() => setPlaybackError('This file could not be played. Its codec may not be supported by your browser, or the file may have moved. Rescan the library; transcoding is not available.')} />
+      : <div className="detail-hero"><Poster media={media} /><div><p className="eyebrow">{media.kind} / {media.extension.slice(1).toUpperCase()}</p><h2 id="detail-title">{media.title}</h2><p className="detail-path">{media.relative_path}</p><p>{(media.bytes / 1024 / 1024).toFixed(1)} MB &middot; {media.completed ? 'Watched' : media.seconds ? `Resume at ${formatTime(media.seconds)}` : 'Not watched yet'}</p>{media.supported ? <button className="primary-button" onClick={() => setPlaying(true)}>{media.completed ? 'Play again' : media.seconds ? 'Resume playback' : 'Play media'} <span aria-hidden="true">&#9654;</span></button> : <p role="alert" className="notice">Catalog only: {media.extension.toUpperCase()} is not enabled for direct browser playback. No transcoding is available.</p>}</div></div>}
+    {playing && <h2 id="detail-title">{media.title}</h2>}
+    {playbackError && <p role="alert" className="notice">{playbackError}</p>}
+    {progressError && <div role="alert" className="notice">{progressError} <button className="text-button" onClick={() => { dialog.current?.close(); onClose(); }}>Close without saving</button></div>}
+    <p className="detail-note">Playback is direct from your configured local folder. MP4/M4V, WebM and OGV containers are eligible; actual playback depends on the codecs supported by your browser.</p>
+    {media.demo === 1 && <a href="/media/ATTRIBUTION.txt" target="_blank" rel="noreferrer">Original demo media &amp; CC0 credits</a>}
+  </dialog>;
+}
+
+function Settings({ catalog, mutate, busy }: { catalog: Catalog; mutate: (path: string, method: string, data: unknown) => Promise<boolean>; busy: boolean }) {
+  const [serverName, setServerName] = useState(catalog.settings.serverName);
+  const [name, setName] = useState('');
+  const [path, setPath] = useState('');
+  const [kind, setKind] = useState('Movies');
+  async function add(event: FormEvent) {
+    event.preventDefault();
+    if (await mutate('/api/libraries', 'POST', { name, path, kind })) { setName(''); setPath(''); }
+  }
+  return <section className="settings-page">
+    <div className="settings-heading"><p className="eyebrow">LOCAL SERVER / CONFIGURATION</p><h1>Make it your library.</h1><p>Point Video-IQ at your media folders. Your files stay where they are.</p></div>
+    <form className="settings-panel server-settings" onSubmit={(event) => { event.preventDefault(); void mutate('/api/settings', 'PUT', { serverName }); }}><h2>Server identity</h2><label>Server name<input required maxLength={120} value={serverName} onChange={(event) => setServerName(event.target.value)} /></label><button disabled={busy} className="secondary-button">Save settings</button><p>Single-user, loopback-only server. Configuration, catalog and progress are stored in SQLite on this machine.</p><p className="folder-path">Database: {catalog.settings.databasePath}</p></form>
+    <form className="settings-panel" onSubmit={(event) => void add(event)}><h2>Add a media library</h2><p>Use an absolute path on the machine running the server, not a browser upload. Subfolders are scanned automatically; symbolic links are skipped.</p><div className="form-grid"><label>Library name<input required maxLength={120} placeholder="My movies" value={name} onChange={(event) => setName(event.target.value)} /></label><label>Library type<select value={kind} onChange={(event) => setKind(event.target.value)}><option>Movies</option><option>Shows</option><option>Videos</option></select></label></div><label>Folder path<input required placeholder="/absolute/path/to/media" value={path} onChange={(event) => setPath(event.target.value)} /></label><button disabled={busy} className="primary-button">{busy ? 'Working...' : 'Add library & scan'}</button></form>
+    <section className="settings-panel"><h2>Configured libraries</h2>{catalog.libraries.length === 0 && <p>No folders configured yet.</p>}{catalog.libraries.map((library) => <div className="configured-library" key={library.id}><div><h3>{library.name} {library.demo && <span className="demo-badge">DEMO</span>}</h3><p className="folder-path">{library.path}</p><p>{library.kind} &middot; {catalog.media.filter((item) => item.library_id === library.id).length} files &middot; <strong>{library.scan_status}</strong>{library.scanned_at && ` · Last scan ${new Date(library.scanned_at).toLocaleString()}`}</p>{library.errors.length > 0 && <ul className="scan-errors" aria-label={`${library.name} scan errors`}>{library.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>}</div><div className="library-actions"><button disabled={busy || library.scan_status === 'scanning'} className="secondary-button" onClick={() => void mutate(`/api/libraries/${library.id}/scan`, 'POST', {})}>{library.scan_status === 'scanning' ? 'Scanning...' : 'Rescan'}</button><button disabled={busy || library.scan_status === 'scanning'} className="text-button" onClick={() => void mutate(`/api/libraries/${library.id}`, 'DELETE', {})}>Remove catalog</button></div></div>)}<p>Removing a library deletes its catalog and saved progress, never the files in the folder. To change a folder, remove its catalog and add the new path.</p></section>
+    <section className="settings-panel demo-panel"><div><h2>Optional sample library</h2><p>Three original visual studies for testing playback. Demo mode is off by default and is not your configured media collection.</p></div><button disabled={busy || catalog.libraries.some((library) => library.demo && library.scan_status === 'scanning')} className="secondary-button" onClick={() => void mutate('/api/demo', 'POST', { enabled: !catalog.libraries.some((library) => library.demo) })}>{catalog.libraries.some((library) => library.demo) ? 'Remove demo' : 'Enable optional demo'}</button></section>
+  </section>;
 }
 
 export default function App() {
-  const [initial] = useState<{ progress: Progress; error: string }>(() => {
-    try { return { progress: readProgress(window.localStorage), error: '' }; }
-    catch { return { progress: {}, error: 'Saved progress could not be read. Previous watch positions are unavailable; new progress will be saved if device storage permits.' }; }
-  });
-  const [progress, setProgress] = useState<Progress>(initial.progress);
-  const [storageError, setStorageError] = useState(initial.error);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState('home');
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState('All topics');
-  const [view, setView] = useState('library');
-  const [selected, setSelected] = useState<Lesson | null>(null);
+  const [selected, setSelected] = useState<Media | null>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
-  const hero = lessons[0];
-  const categories = ['All topics', ...new Set(lessons.map((lesson) => lesson.category))];
-  const visible = lessons.filter((lesson) => {
-    const matches = `${lesson.title} ${lesson.category} ${lesson.description}`.toLowerCase().includes(query.trim().toLowerCase());
-    const saved = progress[lesson.id];
-    return matches && (category === 'All topics' || category === lesson.category) &&
-      (view !== 'continue' || (saved && saved.seconds > 0 && !saved.completed));
-  });
-  const watched = lessons.filter((lesson) => progress[lesson.id]?.completed).length;
 
-  function open(lesson: Lesson, button: HTMLButtonElement) {
-    opener.current = button;
-    setSelected(lesson);
+  async function refresh() {
+    try { setCatalog(await api<Catalog>('/api/state')); setError(''); }
+    catch (failure) { setError(`Cannot load the local server: ${failure instanceof Error ? failure.message : String(failure)}. Start npm run server and retry.`); }
   }
-  function close() {
-    setSelected(null);
-    opener.current?.focus();
+  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    if (!catalog?.libraries.some((library) => library.scan_status === 'scanning')) return;
+    const timer = setTimeout(() => void refresh(), 700);
+    return () => clearTimeout(timer);
+  }, [catalog]);
+  async function mutate(path: string, method: string, data: unknown) {
+    setBusy(true); setError(''); setMessage('');
+    try { setCatalog(await api<Catalog>(path, method, data)); setMessage('Saved to SQLite. Scans update the catalog when finished.'); return true; }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); return false; }
+    finally { setBusy(false); }
   }
-  function save(id: string, seconds: number, duration: number, completed: boolean) {
-    const next = { ...progress, [id]: { seconds, duration, completed } };
-    setProgress(next);
-    try { writeProgress(window.localStorage, next); setStorageError(''); }
-    catch { setStorageError('Progress could not be saved on this device. You can keep watching, but progress may be lost when you leave.'); }
-  }
+  function open(media: Media, element: HTMLButtonElement) { opener.current = element; setSelected(media); }
+  function navigate(next: string) { setView(next); setQuery(''); setMessage(''); }
+  const libraries = catalog?.libraries ?? [];
+  const items = catalog?.media ?? [];
+  const continuing = items.filter((item) => item.seconds && !item.completed);
+  const currentLibrary = libraries.find((library) => library.id === view);
+  const title = view === 'continue' ? 'Continue watching' : currentLibrary?.name ?? 'Your media, all together.';
+  const filtered = items.filter((item) => (view === 'continue' ? !!item.seconds && !item.completed : view === 'home' || item.library_id === view) &&
+    `${item.title} ${item.library_name} ${item.relative_path}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const scanning = libraries.some((library) => library.scan_status === 'scanning');
+  const scanErrors = libraries.some((library) => library.errors.length > 0);
 
-  return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a className="brand" href="/" aria-label="Video-IQ home"><span className="brand-mark" aria-hidden="true">v.</span>Video<span>IQ</span></a>
-        <p className="sidebar-label">YOUR LEARNING SPACE</p>
-        <nav aria-label="Library">
-          <button className={view === 'library' ? 'nav-item active' : 'nav-item'} aria-pressed={view === 'library'} onClick={() => setView('library')}><span aria-hidden="true">&#9638;</span> Discover</button>
-          <button className={view === 'continue' ? 'nav-item active' : 'nav-item'} aria-pressed={view === 'continue'} onClick={() => setView('continue')}><span aria-hidden="true">&#9654;</span> Continue learning</button>
-        </nav>
-        <div className="sidebar-note"><span className="note-symbol" aria-hidden="true">+</span><h3>A little, every day.</h3><p>Big ideas start with small moments of curiosity.</p></div>
-        <div className="profile"><span className="avatar" aria-hidden="true">Y</span><div>You, the curious one<small>Local learning profile</small></div></div>
-      </aside>
-      <main>
-        <header className="topbar"><span className="breadcrumb">Your library <span>/</span> {view === 'library' ? 'Discover' : 'Continue learning'}</span><span className="prototype-badge">PROTOTYPE <i /></span></header>
-        <section className="welcome">
-          <div><p className="eyebrow">MAKE ROOM FOR A NEW IDEA</p><h1>A little more curious.</h1><p>A small collection of big ideas. Pick a topic and press play.</p></div>
-          <div className="learning-count"><strong>{String(watched).padStart(2, '0')}<span> / 03</span></strong><small>studies completed</small></div>
-        </section>
-        {storageError && <p className="notice" role="alert">{storageError}</p>}
-        {view === 'library' && <section className="feature" aria-label="Featured study">
-          <div className="feature-copy"><p className="eyebrow">THE SPOTLIGHT / SPACE</p><h2>Small orbit.<br />Big perspective.</h2><p>Some ideas are easier to see than explain.<br />Start with a little motion.</p><button className="primary-button" onClick={(event) => open(hero, event.currentTarget)}><span aria-hidden="true">&#9654;</span> {progress[hero.id]?.seconds && !progress[hero.id]?.completed ? 'Resume study' : 'Watch the study'}<span className="button-time">0:16</span></button><small className="feature-footnote">Original visual study &middot; No sound needed</small></div>
-          <Artwork lesson={hero} large />
-        </section>}
-        <section className="collection" aria-labelledby="collection-title">
-          <div className="collection-heading"><div><p className="eyebrow">FOLLOW YOUR CURIOSITY</p><h2 id="collection-title">{view === 'library' ? 'Explore the collection' : 'Pick up where you left off'}</h2></div><span className="result-count">{visible.length} {visible.length === 1 ? 'study' : 'studies'}</span></div>
-          <div className="collection-tools"><div className="topics" aria-label="Filter by topic">{categories.map((topic) => <button key={topic} aria-pressed={category === topic} className={category === topic ? 'topic selected' : 'topic'} onClick={() => setCategory(topic)}>{topic}</button>)}</div><label className="search"><span aria-hidden="true">&#9906;</span><input type="search" placeholder="Find your next idea..." aria-label="Search studies" value={query} onChange={(event) => setQuery(event.target.value)} /></label></div>
-          <div className="lesson-grid">{visible.map((lesson) => {
-            const saved = progress[lesson.id];
-            const percent = saved ? Math.min(100, Math.round(saved.seconds / saved.duration * 100)) : 0;
-            return <article className="lesson-card" key={lesson.id}><button className="card-action" aria-label={`${saved?.completed ? 'Replay' : saved?.seconds ? 'Resume' : 'Watch'} ${lesson.title}`} onClick={(event) => open(lesson, event.currentTarget)}><div className="card-art"><Artwork lesson={lesson} /><span className="duration">{formatTime(lesson.duration)}</span><span className="play-indicator" aria-hidden="true">&#9654;</span></div><div className="card-copy"><span className="category">{lesson.category}</span><h3>{lesson.title}</h3><p>{lesson.description}</p><div className="card-footer"><span>{saved?.completed ? 'Completed - watch again' : saved?.seconds ? `Resume at ${formatTime(saved.seconds)}` : 'A fresh perspective'}</span><span aria-hidden="true">&#8599;</span></div></div></button>{saved && <progress aria-label={`${lesson.title} watch progress`} value={saved.completed ? 100 : percent} max={100} />}</article>;
-          })}</div>
-          {visible.length === 0 && <div className="empty-state"><h3>{view === 'continue' ? 'Nothing to resume here yet.' : 'No studies found.'}</h3><p>{view === 'continue' ? 'Watch part of a study, then return here. Try another topic or search if you already started one.' : 'Try a different title or choose All topics.'}</p><button className="topic" onClick={() => { setQuery(''); setCategory('All topics'); setView('library'); }}>Explore all studies</button></div>}
-        </section>
-        <footer><span className="footer-brand">Video-IQ</span><span>Made for curious minds, not endless scrolling.</span><a href="/media/ATTRIBUTION.txt" target="_blank" rel="noreferrer">Original media &amp; credits</a></footer>
-      </main>
-      {selected && <Player key={selected.id} lesson={selected} saved={progress[selected.id]} onProgress={save} onClose={close} />}
-    </div>
-  );
+  function cards(media: Media[]) {
+    return <div className="media-grid">{media.map((item) => <article className="media-card" key={item.id}><button aria-label={`Open ${item.title}`} onClick={(event) => open(item, event.currentTarget)}><Poster media={item} /><h3>{item.title}</h3><p>{item.demo ? 'Optional demo' : item.library_name} &middot; {item.extension.slice(1).toUpperCase()}</p><span className="media-status">{!item.supported ? 'Catalog only · unsupported playback' : item.completed ? 'Watched · replay' : item.seconds ? `Resume at ${formatTime(item.seconds)}` : 'Ready for direct play'}</span></button>{item.duration && <progress aria-label={`${item.title} watch progress`} value={item.completed ? item.duration : item.seconds ?? 0} max={item.duration} />}</article>)}</div>;
+  }
+  return <div className="app-shell">
+    <aside className="sidebar"><a className="brand" href="/" aria-label="Video-IQ home"><span className="brand-mark" aria-hidden="true">V</span>Video<span>IQ</span></a><div className="server-identity"><span className="online-dot" />{catalog?.settings.serverName ?? 'Connecting to server'}</div><p className="sidebar-label">YOUR SPACE</p><nav aria-label="Main navigation"><button className={view === 'home' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('home')} aria-pressed={view === 'home'}><span aria-hidden="true">&#9638;</span> Home</button><button className={view === 'continue' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('continue')} aria-pressed={view === 'continue'}><span aria-hidden="true">&#9654;</span> Continue watching</button></nav><p className="sidebar-label">LIBRARIES <span>{libraries.length}</span></p><nav aria-label="Media libraries">{libraries.map((library) => <button key={library.id} className={view === library.id ? 'nav-item active' : 'nav-item'} onClick={() => navigate(library.id)} aria-pressed={view === library.id}><span aria-hidden="true">&#9641;</span>{library.name}{library.demo && <small>DEMO</small>}</button>)}<button className="nav-item add-library" onClick={() => navigate('settings')}><span aria-hidden="true">+</span> Add library</button></nav><div className="sidebar-bottom"><button className={view === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('settings')} aria-pressed={view === 'settings'}><span aria-hidden="true">&#9881;</span> Settings</button><p>LOCAL SERVER &middot; SQLITE<br />Your files. Your collection.</p></div></aside>
+    <main><header className="topbar"><span>{view === 'settings' ? 'Server settings' : 'Media library'}</span><label className="search"><span aria-hidden="true">&#9906;</span><input type="search" aria-label="Search media" placeholder="Search your library..." value={query} disabled={view === 'settings'} onChange={(event) => setQuery(event.target.value)} /></label><span className="local-badge">LOCAL <i /></span></header>
+      {error && <div role="alert" className="notice">{error} <button className="text-button" onClick={() => void refresh()}>Retry connection</button></div>}
+      {message && <p role="status" className="success-message">{message}</p>}
+      {!catalog && !error && <p className="loading" role="status">Connecting to your local media server...</p>}
+      {catalog && (view === 'settings' ? <Settings catalog={catalog} mutate={mutate} busy={busy} /> : <>
+        <section className="welcome"><div><p className="eyebrow">{currentLibrary ? `${currentLibrary.kind.toUpperCase()} LIBRARY` : 'WELCOME TO VIDEO-IQ'}</p><h1>{title}</h1><p>{currentLibrary?.demo ? 'Optional demo collection — not a configured personal library.' : 'Browse your collection. Find a favorite. Pick up where you left off.'}</p></div><div className="library-summary"><strong>{items.length}</strong><span>media files<br />{libraries.filter((library) => !library.demo).length} configured libraries</span></div></section>
+        {(scanning || scanErrors) && <div className="scan-banner" role="status">{scanning ? 'Scanning configured folders. The catalog will update automatically.' : 'Some library scans reported errors.'}<button className="text-button" onClick={() => navigate('settings')}>View scan details</button></div>}
+        {libraries.length === 0 ? <section className="setup-empty"><div className="setup-symbol" aria-hidden="true">&#9641;</div><p className="eyebrow">YOUR COLLECTION STARTS HERE</p><h2>Bring your media home.</h2><p>Connect a folder of movies, shows or videos. Video-IQ catalogs the files and streams them directly from this machine.</p><button className="primary-button" onClick={() => navigate('settings')}>Configure your first library <span aria-hidden="true">&#8594;</span></button><small>No cloud accounts. No uploads. No demo enabled by default.</small></section> : <>
+          {view === 'home' && !query && continuing.length > 0 && <section className="media-section"><div className="section-heading"><h2>Continue watching</h2><button className="text-button" onClick={() => navigate('continue')}>View all &rarr;</button></div>{cards(continuing.slice(0, 5))}</section>}
+          <section className="media-section"><div className="section-heading"><h2>{query ? `Results for "${query}"` : view === 'home' ? 'All media' : 'In this collection'}</h2><span>{filtered.length} files</span></div>{cards(filtered)}{filtered.length === 0 && <div className="empty-state"><h3>{view === 'continue' ? 'Nothing to resume yet.' : 'No media found.'}</h3><p>{query ? 'Try a different title or filename.' : 'Add playable media to your folder and rescan in Settings. MP4, WebM and OGV are eligible for direct playback; other cataloged formats are labeled unsupported.'}</p></div>}</section>
+        </>}
+      </>)}
+      <footer><strong>Video-IQ</strong><span>Original local media library &middot; Direct play, no transcoding</span><button className="text-button" onClick={() => navigate('settings')}>Server settings</button></footer>
+    </main>
+    {selected && <MediaDetail media={selected} onSaved={() => void refresh()} onClose={() => { setSelected(null); opener.current?.focus(); }} />}
+  </div>;
 }
