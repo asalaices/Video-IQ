@@ -1,0 +1,24 @@
+Video-IQ original sample media
+=============================
+
+orbit.mp4 - The rhythm of an orbit
+An original procedural illustration of circular periodic motion.
+
+wave.mp4 - Meet the sine wave
+An original procedural illustration of a traveling sine wave.
+
+color.mp4 - When light adds up
+An original procedural illustration of additive RGB color.
+
+Created for Video-IQ, 2026. These silent 16-second clips were generated
+specifically for this prototype using FFmpeg's mathematical drawing filters;
+no third-party footage, music, fonts, logos, or artwork is embedded.
+The clips are illustrative studies, not recordings of physical experiments.
+
+To the extent copyright applies to these original sample clips, they are
+dedicated to the public domain under CC0 1.0:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The interface's geometric illustrations and educational descriptions are
+also original to Video-IQ. This dedication applies to sample media only and
+does not establish a license for the entire application's source code.

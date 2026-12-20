@@ -1,0 +1,20 @@
+{
+  "repository": "asalaices/Video-IQ",
+  "session_name": "Video-IQ README",
+  "session_id": "b3c487f9-7a51-47f4-96c1-e3ecc5063815",
+  "cli_session_id": "856ca1cf-0b14-46a8-9a4d-b22271924015",
+  "originating_parent_session_id": "8e82697d-4675-4c6c-99cd-f42bb2fc0fff",
+  "assignment_id": "assignment:8e82697d-4675-4c6c-99cd-f42bb2fc0fff:call_NK8r4ePbwqBXgwBOFno1jy25",
+  "work_name": "Video-IQ interactive web prototype",
+  "track": null,
+  "task": null,
+  "checkout": "/Users/jsalaices/git-dev/worktrees/Video-IQ/friendly-disco",
+  "branch": "video-iq-readme",
+  "base_commit": "3f081cc3275041bfbf7db1ce489e60786855efea",
+  "scope": "Original React prototype, sample media, behavioral tests, CI and README",
+  "handoff_state": "Validated prototype; canonical integration and Brain checkpoint pending",
+  "publication_target": "Feature branch; no pull request requested",
+  "brain_checkpoint": "Pending: consultation profile and submission instructions were permission-denied",
+  "placement": "Existing app-managed checkout retained by coordinator instruction; not relocated",
+  "retention": "Retain checkout and preview for review; no cleanup or canonical sync authorized here"
+}
