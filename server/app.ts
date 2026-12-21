@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { openDatabase, SCHEMA_VERSION } from './migrations.ts';
 import { addItem, addVersion, addLocation, attachPart, catalogState, mapLegacyMedia, reconcileMove, saveItemWatch } from './catalog.ts';
+import { probePart } from './probe.ts';
 import { mkdirSync } from 'node:fs';
 import { open, realpath, stat, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -29,6 +30,9 @@ interface Options {
   demoRoot: string;
   frontendDir: string;
   logger?: Pick<Console, 'error'>;
+  probeBinary?: string;
+  probeTimeoutMs?: number;
+  probeMaxBytes?: number;
 }
 function libraryRow(row: Record<string, unknown>): Library {
   return {
@@ -251,6 +255,15 @@ export function createApplication(options: Options) {
       response.setHeader('X-Content-Type-Options', 'nosniff');
       if (method === 'GET' && path === '/api/state') { json(response, 200, state()); return; }
       if (method === 'GET' && path === '/api/catalog') { json(response, 200, catalogState(db)); return; }
+      const probeMatch = /^\/api\/parts\/([^/]+)\/probe$/.exec(path);
+      if (method === 'POST' && probeMatch) {
+        await body(request);
+        try {
+          const result = await probePart(db, decodeURIComponent(probeMatch[1]), { binary: options.probeBinary,
+            limits: { timeoutMs: options.probeTimeoutMs ?? 15000, maxBytes: options.probeMaxBytes ?? 1048576 } });
+          json(response, 200, result); return;
+        } catch (error) { throw new HttpError(422, error instanceof Error ? error.message : String(error)); }
+      }
       if (method === 'POST' && path === '/api/catalog') {
         const data = await body(request);
         try {

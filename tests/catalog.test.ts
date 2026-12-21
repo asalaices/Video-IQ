@@ -31,7 +31,7 @@ describe('normalized catalog identity', () => {
     const alternate = addVersion(db, item, 'Director cut');
     attachPart(db, 'alternate', alternate, 0);
     attachPart(db, 'second-part', 'version:original', 1);
-    const insert = db.prepare('INSERT INTO media_streams VALUES(?,?,?,?,?,?,?,?)');
+    const insert = db.prepare('INSERT INTO media_streams(id,part_id,stream_index,type,codec,language,is_default,forced) VALUES(?,?,?,?,?,?,?,?)');
     insert.run('video', 'original', 0, 'video', 'h264', null, 1, 0);
     insert.run('english', 'original', 1, 'audio', 'aac', 'eng', 1, 0);
     insert.run('spanish', 'original', 2, 'audio', 'aac', 'spa', 0, 0);

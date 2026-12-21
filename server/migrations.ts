@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 const legacyColumns: Record<string, string[]> = {
   settings: ['id', 'server_name'],
   libraries: ['id', 'name', 'path', 'kind', 'demo', 'scan_status', 'scanned_at', 'errors'],
@@ -122,6 +122,31 @@ const migrations = [
         `);
       },
     },
+  {
+    version: 4,
+    name: 'media-probe-capabilities',
+    apply(db: DatabaseSync) {
+      db.exec(`
+        ALTER TABLE media_parts ADD COLUMN probe_status TEXT NOT NULL DEFAULT 'unprobed';
+        ALTER TABLE media_parts ADD COLUMN probe_error TEXT;
+        ALTER TABLE media_parts ADD COLUMN duration REAL;
+        ALTER TABLE media_parts ADD COLUMN container TEXT;
+        ALTER TABLE media_parts ADD COLUMN bitrate REAL;
+        ALTER TABLE media_streams RENAME TO media_streams_v3;
+        CREATE TABLE media_streams (
+          id TEXT PRIMARY KEY, part_id TEXT NOT NULL REFERENCES media_parts(id) ON DELETE CASCADE,
+          stream_index INTEGER NOT NULL CHECK(stream_index >= 0),
+          type TEXT NOT NULL CHECK(type IN ('video','audio','subtitle')),
+          codec TEXT, language TEXT, is_default INTEGER, forced INTEGER,
+          width INTEGER, height INTEGER, bitrate REAL, subtitle_type TEXT,
+          UNIQUE(part_id,stream_index)
+        );
+        INSERT INTO media_streams(id,part_id,stream_index,type,codec,language,is_default,forced)
+          SELECT id,part_id,stream_index,type,codec,language,is_default,forced FROM media_streams_v3;
+        DROP TABLE media_streams_v3;
+      `);
+    },
+  },
 ];
 
 function version(db: DatabaseSync): number {

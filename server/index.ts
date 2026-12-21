@@ -10,6 +10,9 @@ const app = createApplication({
   dataDir: resolve(process.env.VIDEO_IQ_DATA_DIR ?? join(homedir(), '.local', 'share', 'video-iq')),
   demoRoot: join(root, 'public', 'media'),
   frontendDir: join(root, 'dist'),
+  probeBinary: process.env.VIDEO_IQ_FFPROBE ?? 'ffprobe',
+  probeTimeoutMs: Number(process.env.VIDEO_IQ_PROBE_TIMEOUT_MS ?? 15000),
+  probeMaxBytes: Number(process.env.VIDEO_IQ_PROBE_MAX_BYTES ?? 1048576),
 });
 app.server.listen(port, '127.0.0.1', () => console.log(`Video-IQ local server: http://127.0.0.1:${port}`));
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

@@ -126,11 +126,13 @@ schema and data, and startup reports the error instead of serving a partially
 upgraded database. Schema 3 adds separate locations, metadata hierarchy, versions,
 ordered parts, stream records and item-based watch state, mapping every legacy
 media ID and watch position without deleting the old tables. Reopening schema 3
-does not rerun migrations. Databases from
+does not rerun those migrations. Schema 4 adds nullable probe capabilities and
+preserves existing stream rows. Reopening the current schema does not rerun
+migrations. Databases from
 a newer application schema are rejected; do not downgrade them in place.
 
 Before upgrading a populated database, startup creates a consistent SQLite
-snapshot alongside it named `video-iq.sqlite.pre-v3.<unique-id>.sqlite`.
+snapshot alongside it named `video-iq.sqlite.pre-v4.<unique-id>.sqlite`.
 This includes committed WAL-backed data. Snapshot failure blocks the upgrade.
 Existing snapshots are never overwritten or automatically removed. A migration
 failure reports the snapshot path; successful startup exposes it through the
@@ -177,6 +179,27 @@ are rejected rather than silently merged. Unannounced moves are not guessed or
 matched from filenames. `attach-part` provides explicit version/multipart
 association, refusing occupied positions and conflicting watch states; it does
 not automatically infer that two files are the same film.
+
+## Optional bounded probing (VDEL4)
+
+`POST /api/parts/<part-id>/probe` with an empty JSON object probes one authorized
+catalog part using an already installed `ffprobe`. No tool is installed
+automatically. It opens a validated local-file descriptor and passes an argument
+array, without a shell, allowing only file/pipe protocols. Source media is never
+rewritten. Successful results persist container, duration, bitrate and indexed
+video/audio/subtitle capabilities, including codec, dimensions, language and
+default/forced flags. Unknown fields remain `null`; bitmap/text/unknown subtitle
+types are distinguished. Presence of a binary or a container extension alone
+does not prove playback or transcoding support.
+
+Defaults are a 15-second timeout and 1 MiB JSON output limit. Configure
+`VIDEO_IQ_FFPROBE`, `VIDEO_IQ_PROBE_TIMEOUT_MS` (1–60000), and
+`VIDEO_IQ_PROBE_MAX_BYTES` (1–8388608) when starting the server. Missing tools,
+corrupt/unsupported media, malformed JSON, timeout and excessive output return
+explicit errors and persist a non-ready probe status. Earlier stream evidence
+is retained on failure, but its non-ready status must not be treated as a fresh
+successful probe. Probing is manual through the API for now; automatic scan jobs,
+client-capability negotiation and track-selection UI are separate work.
 
 ## Validation
 
