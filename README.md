@@ -113,6 +113,35 @@ The stream API uses catalog IDs, checks file containment, rejects replaced
 symbolic links, and supports single byte ranges (including suffix/open ranges),
 HEAD, and unsatisfiable-range responses. Multiple ranges are rejected.
 
+## Database upgrades and recovery
+
+Startup applies ordered SQLite migrations using `PRAGMA user_version`.
+Schema 1 adopts the original four-table catalog without reseeding existing
+settings, library paths, media IDs or progress; schema 2 adds catalog/progress
+query indexes. An empty database is initialized by the same migration path.
+All pending steps run in a single transaction: a failed step rolls back the
+schema and data, and startup reports the error instead of serving a partially
+upgraded database. Reopening schema 2 does not rerun migrations. Databases from
+a newer application schema are rejected; do not downgrade them in place.
+
+Before upgrading a populated database, startup creates a consistent SQLite
+snapshot alongside it named `video-iq.sqlite.pre-v2.<unique-id>.sqlite`.
+This includes committed WAL-backed data. Snapshot failure blocks the upgrade.
+Existing snapshots are never overwritten or automatically removed. A migration
+failure reports the snapshot path; successful startup exposes it through the
+local `/api/state` settings response for that run.
+
+For recovery, stop **all** Video-IQ processes using the affected database.
+Preserve the current database and its `-wal`/`-shm` companions before changing
+anything. Copy the selected snapshot into a **new, empty runtime directory**
+as `video-iq.sqlite`, then start with `VIDEO_IQ_DATA_DIR` pointing there.
+Use the matching older application for the original schema, or the current
+application to retry the transactional upgrade. Verify settings, catalog and
+watch positions before switching runtime directories. Never mix old WAL/SHM
+files with a restored snapshot or overwrite a database while a server is running.
+Migration tests cover legacy preservation, injected rollback, future-version
+rejection, idempotence and snapshot restore/re-upgrade.
+
 ## Validation
 
 ```sh

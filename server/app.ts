@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
+import { openDatabase, SCHEMA_VERSION } from './migrations.ts';
 import { mkdirSync } from 'node:fs';
 import { open, realpath, stat, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -106,29 +106,8 @@ export function parseRange(header: string, size: number): { start: number; end: 
 
 export function createApplication(options: Options) {
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(options.dataDir, 'video-iq.sqlite'));
+  const { db, backupPath } = openDatabase(join(options.dataDir, 'video-iq.sqlite'));
   const logger = options.logger ?? console;
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), server_name TEXT NOT NULL);
-    INSERT OR IGNORE INTO settings VALUES (1, 'My Video-IQ');
-    CREATE TABLE IF NOT EXISTS libraries (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-      demo INTEGER NOT NULL DEFAULT 0, scan_status TEXT NOT NULL DEFAULT 'not scanned',
-      scanned_at TEXT, errors TEXT NOT NULL DEFAULT '[]'
-    );
-    CREATE TABLE IF NOT EXISTS media (
-      id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-      relative_path TEXT NOT NULL, title TEXT NOT NULL, extension TEXT NOT NULL,
-      bytes INTEGER NOT NULL, modified_at REAL NOT NULL, supported INTEGER NOT NULL,
-      UNIQUE(library_id, relative_path)
-    );
-    CREATE TABLE IF NOT EXISTS progress (
-      media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-      seconds REAL NOT NULL, duration REAL NOT NULL, completed INTEGER NOT NULL, updated_at TEXT NOT NULL
-    );
-  `);
   db.prepare("UPDATE libraries SET scan_status='interrupted', errors=? WHERE scan_status='scanning'")
     .run(JSON.stringify(['The previous scan was interrupted. Scan again to refresh the catalog.']));
   const scans = new Map<string, Promise<void>>();
@@ -139,7 +118,7 @@ export function createApplication(options: Options) {
   };
   function state() {
     return {
-      settings: { ...db.prepare('SELECT server_name AS serverName FROM settings WHERE id=1').get(), databasePath: join(options.dataDir, 'video-iq.sqlite') },
+      settings: { ...db.prepare('SELECT server_name AS serverName FROM settings WHERE id=1').get(), databasePath: join(options.dataDir, 'video-iq.sqlite'), schemaVersion: SCHEMA_VERSION, migrationBackupPath: backupPath },
       libraries: db.prepare('SELECT * FROM libraries ORDER BY name').all().map(libraryRow)
         .map((library) => ({ ...library, demo: !!library.demo, errors: JSON.parse(library.errors) as string[] })),
       media: db.prepare(`SELECT m.*, l.name AS library_name, l.kind, l.demo,
