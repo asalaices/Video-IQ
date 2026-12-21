@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtemp, mkdir, writeFile, rm, symlink, rename, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink, rename, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -47,6 +47,27 @@ beforeEach(async () => {
 afterEach(async () => { await app.close(); await rm(fixture, { recursive: true, force: true }); });
 
 describe('SQLite configuration and catalog', () => {
+  it('creates an owned session, streams ranges, rejects foreign access and reconciles restart', async () => {
+    const current = await configure();
+    const id = current.media[0].id;
+    const db = new DatabaseSync(join(fixture, 'data', 'video-iq.sqlite'));
+    const metadata = await stat(join(folder, 'First.Film.mp4'));
+    db.prepare("UPDATE media_parts SET probe_status='ready',container='mp4',duration=10,probe_bytes=?,probe_modified_at=? WHERE id=?").run(metadata.size, metadata.mtimeMs, id);
+    db.prepare('INSERT INTO media_streams(id,part_id,stream_index,type,codec) VALUES(?,?,0,?,?)').run('video', id, 'video', 'h264');
+    db.close();
+    const response = await request('/api/sessions', 'POST', { partId: id, client: { containers: ['mp4'], videoCodecs: ['h264'], audioCodecs: [], hls: false } });
+    expect(response.status).toBe(201);
+    const session = await response.json();
+    expect(session).toMatchObject({ state: 'ready', mode: 'direct-play' });
+    const path = `/api/sessions/${session.id}`;
+    expect((await fetch(url + path, { headers: { 'X-Video-IQ-Owner': 'foreign' } })).status).toBe(403);
+    const stream = await fetch(url + path + '/stream', { headers: { 'X-Video-IQ-Owner': session.ownerToken, Range: 'bytes=2-5' } });
+    expect(stream.status).toBe(206); expect(await stream.text()).toBe('2345');
+    await app.close(); await boot();
+    const restarted = await fetch(url + path, { headers: { 'X-Video-IQ-Owner': session.ownerToken } });
+    expect(await restarted.json()).toMatchObject({ state: 'stopped', error: 'Server shutdown.' });
+    expect((await request('/api/sessions', 'POST', { partId: id, client: {} })).status).toBe(400);
+  });
   it('scans additional locations and preserves normalized item/watch identity after explicit move and rescan', async () => {
     const current = await configure();
     const first = current.media[0];
@@ -244,5 +265,19 @@ describe('server entry point', () => {
     const code = await new Promise<number | null>((done) => child.on('exit', done));
     expect(code).not.toBe(0);
     expect(error).toContain('VIDEO_IQ_PORT must be an integer');
+  });
+  it.each([
+    { VIDEO_IQ_STREAM_CONCURRENCY: '0' },
+    { VIDEO_IQ_STREAM_CACHE_BYTES: '1' },
+  ])('rejects invalid streaming configuration before initializing SQLite: %j', async (settings) => {
+    const dataDir = join(fixture, 'invalid-stream-data');
+    const child = spawn(process.execPath, ['--experimental-strip-types', 'server/index.ts'], {
+      cwd: process.cwd(), env: { ...process.env, VIDEO_IQ_DATA_DIR: dataDir, ...settings },
+    });
+    let error = '';
+    child.stderr.on('data', (chunk) => { error += String(chunk); });
+    expect(await new Promise<number | null>((done) => child.on('exit', done))).not.toBe(0);
+    expect(error).toMatch(/streaming limit|Streaming resource limits/);
+    await expect(stat(join(dataDir, 'video-iq.sqlite'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

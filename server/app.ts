@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { openDatabase, SCHEMA_VERSION } from './migrations.ts';
 import { addItem, addVersion, addLocation, attachPart, catalogState, mapLegacyMedia, reconcileMove, saveItemWatch } from './catalog.ts';
 import { probePart } from './probe.ts';
+import { createSessionWorker, ffmpegLauncher, SessionError, defaultLimits, validateSessionLimits, type SessionLimits, type ClientCapabilities } from './sessions.ts';
 import { mkdirSync } from 'node:fs';
 import { open, realpath, stat, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -33,6 +34,8 @@ interface Options {
   probeBinary?: string;
   probeTimeoutMs?: number;
   probeMaxBytes?: number;
+  sessionLimits?: SessionLimits;
+  ffmpegBinary?: string;
 }
 function libraryRow(row: Record<string, unknown>): Library {
   return {
@@ -51,6 +54,15 @@ function text(value: unknown, label: string, max = 120): string {
     throw new HttpError(400, `${label} must be a nonempty string of at most ${max} characters.`);
   }
   return value.trim();
+}
+function sessionClient(value: unknown): ClientCapabilities {
+  if (!value || typeof value !== 'object' || !('containers' in value) || !('videoCodecs' in value) || !('audioCodecs' in value) ||
+    !('hls' in value) || typeof value.hls !== 'boolean') throw new HttpError(400, 'Declare client playback capabilities.');
+  function strings(input: unknown): string[] {
+    if (!Array.isArray(input) || input.length > 64 || !input.every((entry) => typeof entry === 'string' && entry.length <= 100)) throw new HttpError(400, 'Invalid client capabilities.');
+    return input;
+  }
+  return { containers: strings(value.containers), videoCodecs: strings(value.videoCodecs), audioCodecs: strings(value.audioCodecs), hls: value.hls };
 }
 async function directory(value: unknown) {
   const path = text(value, 'Folder path', 4096);
@@ -110,9 +122,13 @@ export function parseRange(header: string, size: number): { start: number; end: 
 }
 
 export function createApplication(options: Options) {
+  validateSessionLimits(options.sessionLimits ?? defaultLimits);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
   const { db, backupPath } = openDatabase(join(options.dataDir, 'video-iq.sqlite'));
   const logger = options.logger ?? console;
+  const sessions = createSessionWorker(db, { cacheDir: join(options.dataDir, 'stream-cache'),
+    limits: options.sessionLimits ?? defaultLimits, onError: (error) => logger.error('Streaming worker failed', error),
+    launch: ffmpegLauncher(options.ffmpegBinary ?? 'ffmpeg') });
   db.prepare("UPDATE libraries SET scan_status='interrupted', errors=? WHERE scan_status='scanning'")
     .run(JSON.stringify(['The previous scan was interrupted. Scan again to refresh the catalog.']));
   const scans = new Map<string, Promise<void>>();
@@ -160,9 +176,13 @@ export function createApplication(options: Options) {
           if (!metadata.isFile()) throw new Error('Path is no longer a regular file.');
           const existing = db.prepare('SELECT legacy_media_id FROM media_parts WHERE location_id=? AND relative_path=?').get(locationId, partPath);
           const id = existing?.legacy_media_id ? String(existing.legacy_media_id) : createHash('sha256').update(`${library.id}/${path}`).digest('hex');
+          const previous = db.prepare('SELECT bytes,modified_at FROM media WHERE id=?').get(id);
           upsert.run(id, library.id, path, basename(entry.name, extname(entry.name)).replace(/[_.]/g, ' '),
             extension, metadata.size, metadata.mtimeMs, formats[extension] ? 1 : 0);
           mapLegacyMedia(db, id);
+          if (previous && (previous.bytes !== metadata.size || previous.modified_at !== metadata.mtimeMs)) {
+            db.prepare("UPDATE media_parts SET probe_status='not-probed',probe_error='Source file changed; probe again.' WHERE legacy_media_id=?").run(id);
+          }
           db.prepare('UPDATE media_parts SET location_id=?,relative_path=? WHERE legacy_media_id=?').run(locationId, partPath, id);
           found.add(id);
         } catch (error) { errors.push(`Cannot catalog ${path}: ${error instanceof Error ? error.message : String(error)}`); }
@@ -253,6 +273,40 @@ export function createApplication(options: Options) {
       const path = url.pathname;
       const method = request.method;
       response.setHeader('X-Content-Type-Options', 'nosniff');
+      await sessions.ready;
+      if (method === 'POST' && path === '/api/sessions') {
+        const data = await body(request);
+        const client = sessionClient(data.client);
+        json(response, 201, await sessions.start(text(data.partId, 'Part ID', 200), client, data.offset === undefined ? 0 : Number(data.offset))); return;
+      }
+      const sessionMatch = /^\/api\/sessions\/([a-f0-9-]{36})(?:\/(heartbeat|replace|stream|index\.m3u8|segment-\d{6}\.ts))?$/.exec(path);
+      if (sessionMatch) {
+        const [, id, action] = sessionMatch;
+        const owner = text(request.headers['x-video-iq-owner'], 'Session owner token', 200);
+        if (method === 'GET' && !action) { json(response, 200, sessions.status(id, owner)); return; }
+        if (method === 'DELETE' && !action) { await sessions.stop(id, owner); json(response, 200, sessions.status(id, owner)); return; }
+        if (method === 'POST' && action === 'heartbeat') {
+          const data = await body(request);
+          if (typeof data.playing !== 'boolean') throw new HttpError(400, 'playing must be a boolean.');
+          sessions.heartbeat(id, owner, data.playing); json(response, 200, sessions.status(id, owner)); return;
+        }
+        if (method === 'POST' && action === 'replace') {
+          const data = await body(request);
+          json(response, 201, await sessions.replace(id, owner, Number(data.offset), sessionClient(data.client))); return;
+        }
+        if (['GET', 'HEAD'].includes(method ?? '') && action === 'stream') {
+          await stream(sessions.authorizeDirect(id, owner), request, response); return;
+        }
+        if (['GET', 'HEAD'].includes(method ?? '') && action && (action === 'index.m3u8' || action.startsWith('segment-'))) {
+          const handle = await sessions.asset(id, owner, action);
+          const metadata = await handle.stat();
+          response.writeHead(200, { 'Content-Type': action === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp2t', 'Content-Length': metadata.size, 'Cache-Control': 'no-store' });
+          if (method === 'HEAD') { await handle.close(); response.end(); return; }
+          const content = handle.createReadStream();
+          content.on('error', (error) => { logger.error('Session output failed', error); response.destroy(); });
+          response.on('close', () => content.destroy()); content.pipe(response); return;
+        }
+      }
       if (method === 'GET' && path === '/api/state') { json(response, 200, state()); return; }
       if (method === 'GET' && path === '/api/catalog') { json(response, 200, catalogState(db)); return; }
       const probeMatch = /^\/api\/parts\/([^/]+)\/probe$/.exec(path);
@@ -373,7 +427,7 @@ export function createApplication(options: Options) {
       content.pipe(response);
     } catch (error) {
       if (response.headersSent) { logger.error('Request failed after headers', error); response.destroy(); return; }
-      if (error instanceof HttpError) json(response, error.status, { error: error.message });
+      if (error instanceof HttpError || error instanceof SessionError) json(response, error.status, { error: error.message });
       else { logger.error('Request failed', error); json(response, 500, { error: 'Internal server error. Check the server log.' }); }
     }
   });
@@ -382,6 +436,7 @@ export function createApplication(options: Options) {
     async close() {
       if (server.listening) await new Promise<void>((done, reject) => server.close((error) => error ? reject(error) : done()));
       await Promise.all(scans.values());
+      await sessions.close();
       db.close();
     },
   };

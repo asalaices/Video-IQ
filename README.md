@@ -23,8 +23,10 @@ This is a working first slice, not a full Plex replacement. The normalized
 catalog API supports movie/show/season/episode relationships, versions and parts;
 the current browser UI still displays the compatible filename-based collection,
 not season/version selection. Shows are not automatically parsed from filenames.
-There is no metadata-provider lookup, artwork download, thumbnail extraction,
-transcoding, authentication, multiuser support, remote access, or deployment.
+The backend now has bounded delivery sessions and optional H.264/AAC HLS remuxing;
+the browser UI still uses the original direct-file player and does not select
+delivery sessions. There is no metadata-provider lookup, artwork download,
+thumbnail extraction, transcoding, authentication, multiuser support, remote access, or deployment.
 Posters are original generated interface geometry, not extracted film artwork.
 
 ## Run the local application
@@ -127,12 +129,13 @@ upgraded database. Schema 3 adds separate locations, metadata hierarchy, version
 ordered parts, stream records and item-based watch state, mapping every legacy
 media ID and watch position without deleting the old tables. Reopening schema 3
 does not rerun those migrations. Schema 4 adds nullable probe capabilities and
-preserves existing stream rows. Reopening the current schema does not rerun
+preserves existing stream rows. Schema 5 persists playback session lifecycle and
+probe source fingerprints. Reopening the current schema does not rerun
 migrations. Databases from
 a newer application schema are rejected; do not downgrade them in place.
 
 Before upgrading a populated database, startup creates a consistent SQLite
-snapshot alongside it named `video-iq.sqlite.pre-v4.<unique-id>.sqlite`.
+snapshot alongside it named `video-iq.sqlite.pre-v5.<unique-id>.sqlite`.
 This includes committed WAL-backed data. Snapshot failure blocks the upgrade.
 Existing snapshots are never overwritten or automatically removed. A migration
 failure reports the snapshot path; successful startup exposes it through the
@@ -200,6 +203,61 @@ explicit errors and persist a non-ready probe status. Earlier stream evidence
 is retained on failure, but its non-ready status must not be treated as a fresh
 successful probe. Probing is manual through the API for now; automatic scan jobs,
 client-capability negotiation and track-selection UI are separate work.
+
+## Bounded delivery-session API (VDEL5)
+
+Probe a part first, then `POST /api/sessions` with `partId`, optional nonnegative
+`offset` in seconds, and `client` containing `containers`, `videoCodecs`,
+`audioCodecs` string arrays and an `hls` boolean. For example, a client may declare
+`{"containers":["mp4"],"videoCodecs":["h264"],"audioCodecs":["aac"],"hls":true}`.
+Only declare capabilities that the actual client supports. Changed files and
+probes from older schemas must be probed again before session creation.
+
+The response contains an opaque `id`, `ownerToken`, mode and state. Send the token
+in `X-Video-IQ-Owner` on every session request; do not log or share it. This is a
+per-session capability, **not user authentication**. Session states are
+`preparing`, `ready`, `playing`, `stopped`, `failed` and `expired`.
+
+| Request under `/api/sessions/<id>` | Behavior |
+| --- | --- |
+| `GET` | Current state, mode and explicit failure |
+| `POST /heartbeat` with `{"playing":true}` | Renew idle lease; ready becomes playing |
+| `DELETE` | Cancel, reap the owned worker and remove its owned cache |
+| `POST /replace` with `offset` and `client` | Stop old session and create a replacement for seeking |
+| `GET`/`HEAD /stream` | Direct-play source with existing safe HTTP Range handling |
+| `GET`/`HEAD /index.m3u8` or `/segment-000000.ts` | Ready, owned HLS output |
+
+Known compatible MP4/M4V, WebM or OGV media uses direct play. A client needing HLS
+can request direct stream for known H.264 video/AAC audio: installed FFmpeg
+remuxes into MPEG-TS HLS without re-encoding. Output segments inherit the source
+keyframe spacing. Other incompatible codecs select a transcode requirement but
+return an explicit unavailable error: encoder profiles, subtitle handling and
+authenticated adaptive transcoding belong to subsequent work. No FFmpeg install
+or background host service is started automatically. Set `VIDEO_IQ_FFMPEG` to
+an already installed binary when needed. Native browser HLS clients cannot add
+these owner headers automatically; this API requires a header-capable client.
+
+Defaults: two concurrent sessions, 15-second startup, 60-second idle lease,
+two-hour lifetime, 256 MiB per-session output, 512 MiB aggregate owned output,
+64 KiB worker log and 64 KiB manifest bounds. Override positive integer limits
+using `VIDEO_IQ_STREAM_CONCURRENCY` (maximum 8), `VIDEO_IQ_STREAM_STARTUP_MS`,
+`VIDEO_IQ_STREAM_IDLE_MS`, `VIDEO_IQ_STREAM_LIFETIME_MS`,
+`VIDEO_IQ_STREAM_OUTPUT_BYTES`, `VIDEO_IQ_STREAM_CACHE_BYTES` and
+`VIDEO_IQ_STREAM_LOG_BYTES`. Invalid/inconsistent limits reject startup.
+Limits are monitored every 250 ms; temporary disk overshoot is possible between
+checks. The cache is under `VIDEO_IQ_DATA_DIR/stream-cache`. Only directories
+matching persisted sessions and their ownership markers are removed; foreign
+entries are retained. Terminal history is retained for 24 hours, capped at
+1,000 records with explicit admission refusal when full.
+
+Cancellation, replacement, failure, expiry and shutdown stop/reap only owned
+jobs. An IPC guardian terminates its FFmpeg process group if its server dies.
+Restart marks previous active sessions failed and clears their owned cache;
+it never revives old jobs or kills an unverified historical PID. Each HTTP Range
+or HLS segment connection can close normally without cancelling playback;
+clients must cancel explicitly or renew heartbeats, otherwise disconnect is
+detected by idle expiry. Token-protected session APIs do not secure the existing
+single-user catalog/legacy playback routes; do not expose this server remotely.
 
 ## Validation
 

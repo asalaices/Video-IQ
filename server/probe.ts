@@ -107,19 +107,22 @@ export async function probePart(db: DatabaseSync, partId: string, options: { bin
   let handle;
   try {
     handle = await openPart(db, partId);
+    const before = await handle.stat();
     const output = await (options.run ?? runProbe)(options.binary ?? 'ffprobe', [
       '-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_format', '-show_streams', '-of', 'json', '/dev/fd/3',
     ], handle.fd, limits);
     if (Buffer.byteLength(output) > limits.maxBytes) throw new ProbeError('output-limit', 'Media probe exceeded its output limit.');
     const result = parseProbe(output);
+    const after = await handle.stat();
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new ProbeError('failed', 'Source changed during media probing; probe again.');
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM media_streams WHERE part_id=?').run(partId);
       const insert = db.prepare('INSERT INTO media_streams VALUES(?,?,?,?,?,?,?,?,?,?,?,?)');
       for (const stream of result.streams) insert.run(`${partId}:${stream.index}`, partId, stream.index, stream.type,
         stream.codec, stream.language, stream.isDefault, stream.forced, stream.width, stream.height, stream.bitrate, stream.subtitleType);
-      db.prepare("UPDATE media_parts SET probe_status='ready',probe_error=NULL,duration=?,container=?,bitrate=? WHERE id=?")
-        .run(result.duration, result.container, result.bitrate, partId);
+      db.prepare("UPDATE media_parts SET probe_status='ready',probe_error=NULL,duration=?,container=?,bitrate=?,probe_bytes=?,probe_modified_at=? WHERE id=?")
+        .run(result.duration, result.container, result.bitrate, before.size, before.mtimeMs, partId);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     return result;

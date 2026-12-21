@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 const legacyColumns: Record<string, string[]> = {
   settings: ['id', 'server_name'],
   libraries: ['id', 'name', 'path', 'kind', 'demo', 'scan_status', 'scanned_at', 'errors'],
@@ -145,6 +145,21 @@ const migrations = [
           SELECT id,part_id,stream_index,type,codec,language,is_default,forced FROM media_streams_v3;
         DROP TABLE media_streams_v3;
       `);
+    },
+  },
+  {
+    version: 5,
+    name: 'playback-session-lifecycle',
+    apply(db: DatabaseSync) {
+      db.exec(`ALTER TABLE media_parts ADD COLUMN probe_bytes INTEGER;
+        ALTER TABLE media_parts ADD COLUMN probe_modified_at REAL;
+        CREATE TABLE playback_sessions (
+        id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, part_id TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('direct-play','direct-stream','transcode')),
+        state TEXT NOT NULL CHECK(state IN ('preparing','ready','playing','stopped','failed','expired')),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL,
+        offset REAL NOT NULL, error TEXT
+      );`);
     },
   },
 ];
