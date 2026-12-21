@@ -19,8 +19,10 @@ branding, artwork, or proprietary assets and is not affiliated with Plex.
 - Enable a clearly labeled, optional original sample library in Settings.
   Demo mode is **off by default**, not a replacement for your configured library.
 
-This is a working first slice, not a full Plex replacement. Shows are grouped
-by configured library and filenames, not automatically parsed into seasons.
+This is a working first slice, not a full Plex replacement. The normalized
+catalog API supports movie/show/season/episode relationships, versions and parts;
+the current browser UI still displays the compatible filename-based collection,
+not season/version selection. Shows are not automatically parsed from filenames.
 There is no metadata-provider lookup, artwork download, thumbnail extraction,
 transcoding, authentication, multiuser support, remote access, or deployment.
 Posters are original generated interface geometry, not extracted film artwork.
@@ -121,11 +123,14 @@ settings, library paths, media IDs or progress; schema 2 adds catalog/progress
 query indexes. An empty database is initialized by the same migration path.
 All pending steps run in a single transaction: a failed step rolls back the
 schema and data, and startup reports the error instead of serving a partially
-upgraded database. Reopening schema 2 does not rerun migrations. Databases from
+upgraded database. Schema 3 adds separate locations, metadata hierarchy, versions,
+ordered parts, stream records and item-based watch state, mapping every legacy
+media ID and watch position without deleting the old tables. Reopening schema 3
+does not rerun migrations. Databases from
 a newer application schema are rejected; do not downgrade them in place.
 
 Before upgrading a populated database, startup creates a consistent SQLite
-snapshot alongside it named `video-iq.sqlite.pre-v2.<unique-id>.sqlite`.
+snapshot alongside it named `video-iq.sqlite.pre-v3.<unique-id>.sqlite`.
 This includes committed WAL-backed data. Snapshot failure blocks the upgrade.
 Existing snapshots are never overwritten or automatically removed. A migration
 failure reports the snapshot path; successful startup exposes it through the
@@ -141,6 +146,37 @@ watch positions before switching runtime directories. Never mix old WAL/SHM
 files with a restored snapshot or overwrite a database while a server is running.
 Migration tests cover legacy preservation, injected rollback, future-version
 rejection, idempotence and snapshot restore/re-upgrade.
+
+## Normalized catalog API (VDEL3)
+
+`GET /api/catalog` exposes local locations, metadata items, versions, ordered
+parts, streams and item watch state. IDs are opaque; the original media ID is
+retained as its part identity and remains usable through the existing stream API.
+`POST /api/catalog` accepts JSON commands:
+
+| `action` | Fields |
+| --- | --- |
+| `add-location` | `libraryId`, absolute `path` |
+| `add-item` | `libraryId`, `type`, `title`; `parentId` and `ordinal` for season/episode |
+| `add-version` | `itemId`, unique `label` |
+| `attach-part` | existing `mediaId`, target `versionId`, nonnegative `ordinal` |
+| `move-part` | existing `mediaId`, target `locationId`, relative `path` |
+
+Additional locations are scanned on the next library rescan. Overlapping roots
+are rejected as ambiguous. Items, versions and parts must remain in the same
+library; seasons require a show parent, episodes require a season parent, and
+sibling/part ordering must be unique. Stream rows reserve distinct video/audio/
+subtitle indexes; actual probing and playback-track selection are separate work,
+not claimed by the model itself.
+
+For a known file move, move the file first, then call `move-part` **before**
+rescanning. The new path must resolve to a regular nonsymlink file inside a
+configured location in the same library. The operation preserves media/part/
+item identity and watch state. Targets already cataloged under another identity
+are rejected rather than silently merged. Unannounced moves are not guessed or
+matched from filenames. `attach-part` provides explicit version/multipart
+association, refusing occupied positions and conflicting watch states; it does
+not automatically infer that two files are the same film.
 
 ## Validation
 

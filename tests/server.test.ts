@@ -47,6 +47,28 @@ beforeEach(async () => {
 afterEach(async () => { await app.close(); await rm(fixture, { recursive: true, force: true }); });
 
 describe('SQLite configuration and catalog', () => {
+  it('scans additional locations and preserves normalized item/watch identity after explicit move and rescan', async () => {
+    const current = await configure();
+    const first = current.media[0];
+    await request(`/api/media/${first.id}/progress`, 'PUT', { seconds: 4, duration: 10, completed: false });
+    const second = join(fixture, 'second-location');
+    await mkdir(second);
+    const locationResponse = await request('/api/catalog', 'POST', { action: 'add-location', libraryId: current.libraries[0].id, path: second });
+    expect(locationResponse.status).toBe(200);
+    const location = (await locationResponse.json()).id;
+    await rename(join(folder, 'First.Film.mp4'), join(second, 'Moved.mp4'));
+    expect((await request('/api/catalog', 'POST', { action: 'move-part', mediaId: first.id, locationId: location, path: 'Moved.mp4' })).status).toBe(200);
+    await writeFile(join(second, 'Another.webm'), 'another');
+    await request(`/api/libraries/${current.libraries[0].id}/scan`, 'POST', {});
+    const rescanned = await scanFinished();
+    expect(rescanned.libraries[0].scan_status).toBe('ready');
+    expect(rescanned.media).toHaveLength(2);
+    expect(rescanned.media.find((item: { id: string }) => item.id === first.id).seconds).toBe(4);
+    const catalog = await (await request('/api/catalog')).json();
+    expect(catalog.parts.find((part: { id: string }) => part.id === first.id)).toMatchObject({ relative_path: 'Moved.mp4', location_id: location });
+    expect(catalog.watch.find((watch: { item_id: string }) => watch.item_id === `item:${first.id}`).seconds).toBe(4);
+    expect(await (await request(`/api/media/${first.id}/stream`)).text()).toBe('0123456789');
+  });
   it('persists settings, libraries, catalog and progress across server restart', async () => {
     expect((await state()).libraries).toEqual([]);
     await request('/api/settings', 'PUT', { serverName: 'Living room' });
@@ -164,6 +186,7 @@ describe('safe local streaming', () => {
     expect((await request(`/api/media/${first.id}/stream`)).status).toBe(403);
     const db = new DatabaseSync(join(fixture, 'data', 'video-iq.sqlite'));
     db.prepare('UPDATE media SET relative_path=? WHERE id=?').run('../private.mp4', first.id);
+    db.prepare('UPDATE media_parts SET relative_path=? WHERE legacy_media_id=?').run('../private.mp4', first.id);
     db.close();
     expect((await request(`/api/media/${first.id}/stream`)).status).toBe(403);
   });

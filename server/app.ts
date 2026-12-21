@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { openDatabase, SCHEMA_VERSION } from './migrations.ts';
+import { addItem, addVersion, addLocation, attachPart, catalogState, mapLegacyMedia, reconcileMove, saveItemWatch } from './catalog.ts';
 import { mkdirSync } from 'node:fs';
 import { open, realpath, stat, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -133,35 +134,42 @@ export function createApplication(options: Options) {
     const upsert = db.prepare(`INSERT INTO media VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET title=excluded.title, bytes=excluded.bytes,
       modified_at=excluded.modified_at, supported=excluded.supported`);
-    async function walk(folder: string, depth: number): Promise<void> {
-      if (depth > 32) { errors.push(`Depth limit reached: ${relative(library.path, folder)}`); return; }
+    async function walk(folder: string, depth: number, locationId: string, root: string): Promise<void> {
+      if (depth > 32) { errors.push(`Depth limit reached: ${relative(root, folder)}`); return; }
       let entries;
       try { entries = await readdir(folder, { withFileTypes: true }); }
-      catch (error) { errors.push(`Cannot read ${relative(library.path, folder) || 'library folder'}: ${error instanceof Error ? error.message : String(error)}`); return; }
+      catch (error) { errors.push(`Cannot read ${relative(root, folder) || 'library folder'}: ${error instanceof Error ? error.message : String(error)}`); return; }
       for (const entry of entries) {
         if (++visited > 10000) { errors.push('Scan limit reached (10,000 entries). Split this library into smaller folders.'); return; }
         if (entry.name.startsWith('.')) continue;
         const file = join(folder, entry.name);
-        const path = relative(library.path, file);
+        const partPath = relative(root, file);
+        const path = locationId === `location:${library.id}` ? partPath : `@${locationId}/${partPath}`;
         if (entry.isSymbolicLink()) { errors.push(`Skipped symbolic link: ${path}`); continue; }
-        if (entry.isDirectory()) { await walk(file, depth + 1); continue; }
+        if (entry.isDirectory()) { await walk(file, depth + 1, locationId, root); continue; }
         const extension = extname(entry.name).toLowerCase();
         if (!entry.isFile() || !(extension in formats)) continue;
         try {
           const canonical = await realpath(file);
-          if (!inside(library.path, canonical) || canonical !== file) throw new Error('Path changed or is outside the library.');
+          if (!inside(root, canonical) || canonical !== file) throw new Error('Path changed or is outside the library.');
           const metadata = await stat(canonical);
           if (!metadata.isFile()) throw new Error('Path is no longer a regular file.');
-          const id = createHash('sha256').update(`${library.id}/${path}`).digest('hex');
+          const existing = db.prepare('SELECT legacy_media_id FROM media_parts WHERE location_id=? AND relative_path=?').get(locationId, partPath);
+          const id = existing?.legacy_media_id ? String(existing.legacy_media_id) : createHash('sha256').update(`${library.id}/${path}`).digest('hex');
           upsert.run(id, library.id, path, basename(entry.name, extname(entry.name)).replace(/[_.]/g, ' '),
             extension, metadata.size, metadata.mtimeMs, formats[extension] ? 1 : 0);
+          mapLegacyMedia(db, id);
+          db.prepare('UPDATE media_parts SET location_id=?,relative_path=? WHERE legacy_media_id=?').run(locationId, partPath, id);
           found.add(id);
         } catch (error) { errors.push(`Cannot catalog ${path}: ${error instanceof Error ? error.message : String(error)}`); }
       }
     }
     try {
-      if (await realpath(library.path) !== library.path) throw new Error('Configured folder changed. Remove and reconfigure this library.');
-      await walk(library.path, 0);
+      for (const location of db.prepare('SELECT * FROM library_locations WHERE library_id=?').all(library.id)) {
+        const root = String(location.path);
+        if (await realpath(root) !== root) throw new Error('Configured folder changed. Remove and reconfigure this library.');
+        await walk(root, 0, String(location.id), root);
+      }
       if (errors.length === 0) {
         for (const row of db.prepare('SELECT id FROM media WHERE library_id=?').all(library.id)) {
           if (!found.has(String(row.id))) db.prepare('DELETE FROM media WHERE id=?').run(row.id!);
@@ -193,11 +201,14 @@ export function createApplication(options: Options) {
     const library = getLibrary(media.library_id);
     let handle;
     try {
-      if (await realpath(library.path) !== library.path) throw new HttpError(403, 'Configured library root has changed.');
-      const file = resolve(library.path, media.relative_path);
-      if (!inside(library.path, file)) throw new HttpError(403, 'File is outside the configured library.');
+      const part = db.prepare('SELECT p.relative_path,l.path FROM media_parts p JOIN library_locations l ON l.id=p.location_id WHERE p.legacy_media_id=?').get(id);
+      if (!part) throw new HttpError(404, 'Media part is unavailable.');
+      const root = String(part.path);
+      if (await realpath(root) !== root) throw new HttpError(403, 'Configured library root has changed.');
+      const file = resolve(root, String(part.relative_path));
+      if (!inside(root, file)) throw new HttpError(403, 'File is outside the configured library.');
       const canonical = await realpath(file);
-      if (canonical !== file || !inside(library.path, canonical)) throw new HttpError(403, 'Symbolic links and outside-library files cannot be streamed.');
+      if (canonical !== file || !inside(root, canonical)) throw new HttpError(403, 'Symbolic links and outside-library files cannot be streamed.');
       const before = await stat(canonical);
       handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
       const metadata = await handle.stat();
@@ -239,6 +250,26 @@ export function createApplication(options: Options) {
       const method = request.method;
       response.setHeader('X-Content-Type-Options', 'nosniff');
       if (method === 'GET' && path === '/api/state') { json(response, 200, state()); return; }
+      if (method === 'GET' && path === '/api/catalog') { json(response, 200, catalogState(db)); return; }
+      if (method === 'POST' && path === '/api/catalog') {
+        const data = await body(request);
+        try {
+          let id: string | undefined;
+          switch (data.action) {
+            case 'add-item':
+              id = addItem(db, { libraryId: text(data.libraryId, 'Library ID', 200), type: text(data.type, 'Item type'), title: text(data.title, 'Title', 200), parentId: data.parentId === undefined ? undefined : text(data.parentId, 'Parent ID', 200), ordinal: data.ordinal === undefined ? undefined : Number(data.ordinal) }); break;
+            case 'add-version': id = addVersion(db, text(data.itemId, 'Item ID', 200), text(data.label, 'Version label', 200)); break;
+            case 'add-location': id = await addLocation(db, text(data.libraryId, 'Library ID', 200), text(data.path, 'Folder path', 4096)); break;
+            case 'attach-part': attachPart(db, text(data.mediaId, 'Media ID', 200), text(data.versionId, 'Version ID', 200), Number(data.ordinal)); break;
+            case 'move-part': await reconcileMove(db, text(data.mediaId, 'Media ID', 200), text(data.locationId, 'Location ID', 200), text(data.path, 'Relative path', 4096)); break;
+            default: throw new HttpError(400, 'Unknown catalog operation.');
+          }
+          json(response, 200, { id, catalog: catalogState(db) }); return;
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+      }
       if (method === 'PUT' && path === '/api/settings') {
         const data = await body(request);
         db.prepare('UPDATE settings SET server_name=? WHERE id=1').run(text(data.serverName, 'Server name'));
@@ -253,6 +284,7 @@ export function createApplication(options: Options) {
         if (db.prepare('SELECT id FROM libraries WHERE path=?').get(folder)) throw new HttpError(409, 'This folder is already configured.');
         const id = randomUUID();
         db.prepare('INSERT INTO libraries(id,name,path,kind) VALUES(?,?,?,?)').run(id, name, folder, kind);
+        db.prepare('INSERT INTO library_locations VALUES(?,?,?)').run(`location:${id}`, id, folder);
         startScan(getLibrary(id));
         json(response, 201, state()); return;
       }
@@ -268,6 +300,7 @@ export function createApplication(options: Options) {
           if (db.prepare('SELECT id FROM libraries WHERE path=?').get(folder)) throw new HttpError(409, 'Demo folder is already configured as a library.');
           const id = randomUUID();
           db.prepare('INSERT INTO libraries(id,name,path,kind,demo) VALUES(?,?,?,?,1)').run(id, 'Optional demo', folder, 'Videos');
+          db.prepare('INSERT INTO library_locations VALUES(?,?,?)').run(`location:${id}`, id, folder);
           startScan(getLibrary(id));
         }
         json(response, 200, state()); return;
@@ -289,9 +322,15 @@ export function createApplication(options: Options) {
         if (typeof data.seconds !== 'number' || !Number.isFinite(data.seconds) || data.seconds < 0 ||
           typeof data.duration !== 'number' || !Number.isFinite(data.duration) || data.duration <= 0 ||
           data.seconds > data.duration || typeof data.completed !== 'boolean') throw new HttpError(400, 'Invalid watch progress.');
+        const updatedAt = new Date().toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
         db.prepare(`INSERT INTO progress VALUES(?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET
           seconds=excluded.seconds, duration=excluded.duration, completed=excluded.completed, updated_at=excluded.updated_at`)
-          .run(progressMatch[1], data.seconds, data.duration, data.completed ? 1 : 0, new Date().toISOString());
+          .run(progressMatch[1], data.seconds, data.duration, data.completed ? 1 : 0, updatedAt);
+        saveItemWatch(db, progressMatch[1], data.seconds, data.duration, data.completed, updatedAt);
+        db.exec('COMMIT');
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
         json(response, 200, { saved: true }); return;
       }
       const streamMatch = /^\/api\/media\/([a-f0-9]{64})\/stream$/.exec(path);

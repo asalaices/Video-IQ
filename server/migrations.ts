@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 const legacyColumns: Record<string, string[]> = {
   settings: ['id', 'server_name'],
   libraries: ['id', 'name', 'path', 'kind', 'demo', 'scan_status', 'scanned_at', 'errors'],
@@ -54,6 +54,74 @@ const migrations = [
       `);
     },
   },
+    {
+      version: 3,
+      name: 'normalized-library-catalog',
+      apply(db: DatabaseSync) {
+        db.exec(`
+          CREATE TABLE library_locations (
+            id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            path TEXT NOT NULL UNIQUE
+          );
+          CREATE TABLE metadata_items (
+            id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            type TEXT NOT NULL CHECK(type IN ('movie','show','season','episode','video')),
+            title TEXT NOT NULL, parent_id TEXT REFERENCES metadata_items(id) ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL CHECK(ordinal >= 0)
+          );
+          CREATE UNIQUE INDEX metadata_sibling_order ON metadata_items(parent_id,ordinal) WHERE parent_id IS NOT NULL;
+          CREATE TABLE media_versions (
+            id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES metadata_items(id) ON DELETE CASCADE,
+            label TEXT NOT NULL, UNIQUE(item_id,label)
+          );
+          CREATE TABLE media_parts (
+            id TEXT PRIMARY KEY, version_id TEXT NOT NULL REFERENCES media_versions(id) ON DELETE CASCADE,
+            location_id TEXT NOT NULL REFERENCES library_locations(id) ON DELETE CASCADE,
+            relative_path TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+            legacy_media_id TEXT UNIQUE REFERENCES media(id) ON DELETE CASCADE,
+            UNIQUE(version_id,ordinal), UNIQUE(location_id,relative_path)
+          );
+          CREATE TABLE media_streams (
+            id TEXT PRIMARY KEY, part_id TEXT NOT NULL REFERENCES media_parts(id) ON DELETE CASCADE,
+            stream_index INTEGER NOT NULL CHECK(stream_index >= 0),
+            type TEXT NOT NULL CHECK(type IN ('video','audio','subtitle')),
+            codec TEXT, language TEXT, is_default INTEGER NOT NULL DEFAULT 0,
+            forced INTEGER NOT NULL DEFAULT 0, UNIQUE(part_id,stream_index)
+          );
+          CREATE TABLE item_watch (
+            item_id TEXT PRIMARY KEY REFERENCES metadata_items(id) ON DELETE CASCADE,
+            seconds REAL NOT NULL, duration REAL NOT NULL, completed INTEGER NOT NULL, updated_at TEXT NOT NULL
+          );
+          CREATE TRIGGER metadata_parent_insert BEFORE INSERT ON metadata_items BEGIN
+            SELECT CASE WHEN
+              (NEW.type IN ('season','episode') AND NOT EXISTS (
+                SELECT 1 FROM metadata_items WHERE id=NEW.parent_id AND library_id=NEW.library_id
+                  AND type=CASE NEW.type WHEN 'season' THEN 'show' ELSE 'season' END))
+              OR (NEW.type NOT IN ('season','episode') AND NEW.parent_id IS NOT NULL)
+              THEN RAISE(ABORT, 'Invalid metadata parent') END;
+          END;
+          CREATE TRIGGER part_library_insert BEFORE INSERT ON media_parts BEGIN
+            SELECT CASE WHEN NOT EXISTS (
+              SELECT 1 FROM media_versions v JOIN metadata_items i ON i.id=v.item_id
+                JOIN library_locations l ON l.library_id=i.library_id WHERE v.id=NEW.version_id AND l.id=NEW.location_id)
+              THEN RAISE(ABORT, 'Part library mismatch') END;
+          END;
+          CREATE TRIGGER part_library_update BEFORE UPDATE ON media_parts BEGIN
+            SELECT CASE WHEN NOT EXISTS (
+              SELECT 1 FROM media_versions v JOIN metadata_items i ON i.id=v.item_id
+                JOIN library_locations l ON l.library_id=i.library_id WHERE v.id=NEW.version_id AND l.id=NEW.location_id)
+              THEN RAISE(ABORT, 'Part library mismatch') END;
+          END;
+          INSERT INTO library_locations SELECT 'location:'||id,id,path FROM libraries;
+          INSERT INTO metadata_items SELECT 'item:'||m.id,m.library_id,
+            CASE WHEN l.kind='Movies' THEN 'movie' ELSE 'video' END,m.title,NULL,0
+            FROM media m JOIN libraries l ON l.id=m.library_id;
+          INSERT INTO media_versions SELECT 'version:'||id,'item:'||id,'Original' FROM media;
+          INSERT INTO media_parts SELECT id,'version:'||id,'location:'||library_id,relative_path,0,id FROM media;
+          INSERT INTO item_watch SELECT 'item:'||media_id,seconds,duration,completed,updated_at FROM progress;
+        `);
+      },
+    },
 ];
 
 function version(db: DatabaseSync): number {

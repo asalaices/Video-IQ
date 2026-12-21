@@ -61,7 +61,12 @@ describe('versioned SQLite migration and recovery', () => {
     const first = openDatabase(filename);
     expect(first.backupPath).not.toBeNull();
     expect(snapshot(first.db)).toEqual(expected);
-    expect(version(first.db)).toBe(2);
+    expect(first.db.prepare('SELECT legacy_media_id FROM media_parts ORDER BY legacy_media_id').all().map((row) => row.legacy_media_id)).toEqual(['original-a', 'original-b']);
+    expect(first.db.prepare('SELECT item_id,seconds,completed FROM item_watch ORDER BY item_id').all()).toEqual([
+      { item_id: 'item:original-a', seconds: 12.75, completed: 0 },
+      { item_id: 'item:original-b', seconds: 50, completed: 1 },
+    ]);
+    expect(version(first.db)).toBe(SCHEMA_VERSION);
     expect(first.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     first.db.close();
     const second = openDatabase(filename);
@@ -78,7 +83,7 @@ describe('versioned SQLite migration and recovery', () => {
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='media_library_title'").all()).toEqual([]);
     db.prepare('UPDATE settings SET server_name=?').run('Legacy remains writable');
     migrateDatabase(db);
-    expect(version(db)).toBe(2);
+    expect(version(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare('SELECT server_name FROM settings').get()?.server_name).toBe('Legacy remains writable');
     db.close();
   });
@@ -88,16 +93,16 @@ describe('versioned SQLite migration and recovery', () => {
     expect(version(db)).toBe(0);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
     migrateDatabase(db);
-    expect(version(db)).toBe(2); db.close();
+    expect(version(db)).toBe(SCHEMA_VERSION); db.close();
   });
   it('upgrades a previously versioned baseline without reinitializing it', () => {
     const old = seed(); const expected = snapshot(old); old.exec('PRAGMA user_version=1'); old.close();
     const current = openDatabase(filename);
-    expect(snapshot(current.db)).toEqual(expected); expect(version(current.db)).toBe(2); current.db.close();
+    expect(snapshot(current.db)).toEqual(expected); expect(version(current.db)).toBe(SCHEMA_VERSION); current.db.close();
   });
   it('rejects future versions without creating backups or mutating any rows', async () => {
     const db = seed(); const expected = snapshot(db); db.exec('PRAGMA user_version=99'); db.close();
-    expect(() => openDatabase(filename)).toThrow('Database schema 99 is newer than supported schema 2');
+    expect(() => openDatabase(filename)).toThrow(`Database schema 99 is newer than supported schema ${SCHEMA_VERSION}`);
     const check = new DatabaseSync(filename);
     expect(snapshot(check)).toEqual(expected); expect(version(check)).toBe(99); check.close();
     expect((await readdir(root)).filter((name) => name.includes('.pre-v'))).toEqual([]);
@@ -112,14 +117,14 @@ describe('versioned SQLite migration and recovery', () => {
     const restored = new DatabaseSync(recovery);
     expect(version(restored)).toBe(0); expect(snapshot(restored)).toEqual(expected); restored.close();
     const retry = openDatabase(recovery);
-    expect(snapshot(retry.db)).toEqual(expected); expect(version(retry.db)).toBe(2); retry.db.close();
+    expect(snapshot(retry.db)).toEqual(expected); expect(version(retry.db)).toBe(SCHEMA_VERSION); retry.db.close();
   });
   it('retains a recovery snapshot and reports its path when startup migration fails', async () => {
     const old = seed(); const expected = snapshot(old); old.close();
     expect(() => openDatabase(filename, () => { throw new Error('fault'); })).toThrow(/Recovery snapshot:/);
     const check = new DatabaseSync(filename);
     expect(version(check)).toBe(0); expect(snapshot(check)).toEqual(expected); check.close();
-    const files = (await readdir(root)).filter((name) => name.includes('.pre-v2.'));
+    const files = (await readdir(root)).filter((name) => name.includes(`.pre-v${SCHEMA_VERSION}.`));
     expect(files).toHaveLength(1);
     const backup = new DatabaseSync(join(root, files[0]));
     expect(snapshot(backup)).toEqual(expected); backup.close();
